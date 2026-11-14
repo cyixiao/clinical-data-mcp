@@ -1,12 +1,13 @@
 # Clinical Data MCP
 
-Seven tools for searching MIMIC records, summarizing patients and comparing cohorts.
+Eight tools for finding ICD codes, searching MIMIC records, summarizing patients and comparing cohorts.
 
 ## What it does
 
 - **`search_patient_notes`** finds a patient's radiology reports and discharge summaries by note type, date, keyword or admission ID. It returns original text, IDs and dates, newest first. Optional `max_chars` limits the amount of note text per page.
 - **`get_patient_overview`** returns patient information, admissions, recorded diagnoses, and note counts and date ranges. For notes missing an admission ID, it checks whether the note date falls within one of that patient's admissions. Inferred counts are separate from verified counts.
 - **`search_notes_semantic`** searches a patient's notes by meaning using a Databricks vector index. It returns full original notes, their IDs and dates, a matching passage and similarity scores.
+- **`search_icd_codes`** looks up disease names in the MIMIC diagnosis dictionary and returns candidate ICD codes, versions and full titles. It searches both ICD-9 and ICD-10 unless a version is specified.
 - **`search_cohort`** finds admissions matching diagnosis, gender, age and admission date filters. Each row contains a patient ID and admission ID, demographic fields and admission dates. Results are ordered by patient ID and admission ID, with 20 admissions per page by default.
 - **`get_cohort_overview`** summarizes all admissions matching the same filters. It returns patient and admission counts, gender counts, age and length-of-stay statistics, the ten most frequent coded diagnoses, and note availability.
 - **`compare_cohorts`** compares two cohorts on age, length of stay or the prevalence of a specified recorded diagnosis. It returns summary statistics, statistical tests, p-values and significance flags.
@@ -82,6 +83,20 @@ Example arguments for `search_notes_semantic`:
 Optional `hadm_id` restricts results to a verified admission. `top_k` is 1–100, default 10. Follow `next_offset` with the same query and filters. Each note appears once, ranked by its best passage score. The tool checks the original note before returning its full text. Scores reflect similarity to the query; review the text to interpret the findings.
 
 Results cover indexed patients only. The tool considers up to 10,000 matching passages and reports `search_truncated` if that limit is reached. An unindexed patient returns no results. Repeated pages assume the index stays unchanged.
+
+### ICD code lookup
+
+Look up a disease name before selecting codes for a cohort:
+
+```json
+{"disease_name": "heart failure", "limit": 10}
+```
+
+`search_icd_codes` queries `d_icd_diagnoses`. All words must appear in the English diagnosis title, in any order and ignoring case. Exact title matches come first, followed by other matches ordered by version and code. Optional `icd_version` selects `9` or `10`; omit it to search both. `limit` is 1–100, default 20. Follow `next_offset` with the same name and version to get more codes.
+
+Each entry in `codes` contains `icd_code`, `icd_version` and `long_title`, as stored in the dictionary. Read the full titles to choose the intended diagnosis. Everyday names and abbreviations may need a medical synonym; for example, try `"malignant neoplasm lung"` for lung cancer. The tool does not expand synonyms itself. A dictionary match does not guarantee that patients have that code.
+
+Pass a selected code and its version to `search_cohort`, `get_cohort_overview` or a filter set in `compare_cohorts`. Each current cohort filter accepts one code at a time; a broad disease can require several separate code queries.
 
 Example arguments for `search_cohort`:
 

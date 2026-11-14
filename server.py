@@ -346,6 +346,42 @@ def get_evidence(
             "next_offset": offset + limit if has_more else None}
 
 
+@mcp.tool(description="Find candidate ICD diagnosis codes by disease name in the MIMIC diagnosis dictionary. All words must occur in the English title, in any order, case-insensitively. Use medical terms or retry with synonyms for everyday names and abbreviations. Searches ICD-9 and ICD-10 by default; optional icd_version selects 9 or 10. Returns stored codes, versions and full titles with pagination. Review titles and clarify the intended disease when needed, then pass a selected code and version to the cohort tools.")
+def search_icd_codes(
+    disease_name: str,
+    icd_version: StrictInt | None = None,
+    limit: StrictInt = 20,
+    offset: StrictInt = 0,
+) -> dict[str, Any]:
+    if not isinstance(disease_name, str) or not disease_name.strip():
+        raise ValueError("disease_name must contain text.")
+    disease_name = " ".join(disease_name.split())
+    check_integer(limit, "limit", maximum=100)
+    check_integer(offset, "offset", minimum=0, maximum=2**31 - 1)
+    values = {"disease_name": disease_name, "fetch_limit": limit + 1, "offset": offset}
+    filters = ["icd_version IN (9, 10)"]
+    if icd_version is not None:
+        check_integer(icd_version, "icd_version", minimum=9, maximum=10)
+        values["icd_version"] = icd_version
+        filters.append("icd_version = :icd_version")
+    for i, word in enumerate(dict.fromkeys(disease_name.lower().split())):
+        values[f"word_{i}"] = word
+        filters.append(f"instr(lower(long_title), :word_{i}) > 0")
+    rows = query(f"""
+        SELECT icd_code, icd_version, long_title
+        FROM d_icd_diagnoses
+        WHERE {' AND '.join(filters)}
+        ORDER BY CASE WHEN lower(long_title) = lower(:disease_name) THEN 0 ELSE 1 END,
+                 icd_version, icd_code
+        LIMIT :fetch_limit OFFSET :offset
+    """, values)
+    has_more = len(rows) > limit
+    return {"disease_name": disease_name, "icd_version": icd_version,
+            "source_tables": ["d_icd_diagnoses"], "codes": rows[:limit],
+            "returned_count": min(len(rows), limit), "has_more": has_more,
+            "next_offset": offset + limit if has_more else None}
+
+
 def cohort_query(diagnosis_keyword=None, icd_code=None, icd_version=None, gender=None,
                  min_age=None, max_age=None, start_date=None, end_date=None):
     values, filters, diagnosis_filters = {}, [], []
