@@ -1,22 +1,24 @@
 # Clinical Data MCP
 
-This version includes two physician tools, two researcher tools and one shared tool for checking source records.
+Seven tools for searching MIMIC records, summarizing patients and comparing cohorts.
 
 ## What it does
 
-- **`search_patient_notes`** finds a patient's radiology reports and discharge summaries. It supports filters for note type, date, keyword and admission ID, and returns the original text with record IDs and dates. Results are shown newest first, with 20 notes per page by default.
-- **`get_patient_overview`** returns patient information, admissions, recorded diagnoses, and note counts and date ranges. You can select one admission using `hadm_id`. Notes without a verified admission are listed separately.
+- **`search_patient_notes`** finds a patient's radiology reports and discharge summaries by note type, date, keyword or admission ID. It returns original text, IDs and dates, newest first. Optional `max_chars` limits the amount of note text per page.
+- **`get_patient_overview`** returns patient information, admissions, recorded diagnoses, and note counts and date ranges. For notes missing an admission ID, it checks whether the note date falls within one of that patient's admissions. Inferred counts are separate from verified counts.
+- **`search_notes_semantic`** searches a patient's notes by meaning using a Databricks vector index. It returns full original notes, their IDs and dates, a matching passage and similarity scores.
 - **`search_cohort`** finds admissions matching diagnosis, gender, age and admission date filters. Each row contains a patient ID and admission ID, demographic fields and admission dates. Results are ordered by patient ID and admission ID, with 20 admissions per page by default.
-- **`get_cohort_overview`** summarizes all admissions matching the same filters. It returns distinct patient and admission counts, gender counts, age statistics, admission dates, the ten most frequent coded diagnoses, and note counts and dates.
-- **`get_evidence`** retrieves the source records behind a result. Choose `patient`, `admissions`, `diagnoses` or `notes` with `evidence_type`. It returns original fields and source table names, with diagnosis descriptions for coded diagnoses and full original text for notes. Both physicians and researchers can use it to inspect an individual patient from a previous result.
+- **`get_cohort_overview`** summarizes all admissions matching the same filters. It returns patient and admission counts, gender counts, age and length-of-stay statistics, the ten most frequent coded diagnoses, and note availability.
+- **`compare_cohorts`** compares two cohorts on age, length of stay or the prevalence of a specified recorded diagnosis. It returns summary statistics, statistical tests, p-values and significance flags.
+- **`get_evidence`** retrieves original `patient`, `admissions`, `diagnoses` or `notes` records. Optional `concept` searches note text or diagnosis descriptions for a literal phrase.
 
-All tools query the MIMIC tables in Databricks. The physician and evidence tools require `subject_id`; the researcher tools use cohort filters.
+The tools use MIMIC tables in Databricks. Patient tools require `subject_id`; cohort tools use cohort filters.
 
 ## How to use
 
 Run the commands below from this folder.
 
-Install dependencies with Python 3.11 or newer:
+Install dependencies with Python 3.12 or newer:
 
 ```sh
 python3 -m venv .venv
@@ -47,11 +49,39 @@ Example arguments for `search_patient_notes`:
 
 Optional filters are `note_type` (`radiology` or `discharge`), `start_date`, `end_date`, `keyword` and `hadm_id`. Dates use `YYYY-MM-DD`, including both endpoints. Use the returned `next_offset` as `offset` to get the next page.
 
+Add `"max_chars": 8000` to limit total note text per page. Notes are returned whole; if the first note alone exceeds the budget, it is still returned with `max_chars_exceeded: true`. `next_offset` accounts for the actual number returned. Omitting `max_chars` preserves count-based pagination.
+
 Example arguments for `get_patient_overview`:
 
 ```json
 {"subject_id": 10000032, "hadm_id": 22595853}
 ```
+
+`note_count` contains only verified admission links. `note_count_inferred` counts notes with a missing admission ID whose timestamp falls inside exactly one admission for the same patient, including both endpoints. The inferred first and last dates have separate fields. Multiple candidate admissions appear in `ambiguous_notes`; remaining missing or invalid links appear in `unlinked_notes`. Admission filters in note search and evidence retrieval still require a verified link.
+
+### Semantic note search
+
+Set the three vector-search values in `.env`. Use an index name in the form `catalog.schema.mcp_note_index`, with letters, numbers and underscores in each part. The default embedding model is `databricks-gte-large-en`.
+
+Build a small index first:
+
+```sh
+PATH="$PWD/.venv/bin:$PATH" .venv/bin/python build_note_index.py --subject-id 10000032
+```
+
+Repeat `--subject-id` to add more patients, or use `--all` to index all radiology and discharge notes. The script creates a Standard vector-search endpoint if needed, divides notes into overlapping passages, and creates a Delta Sync index with managed embeddings. It stores passages in `<index_name>_chunks` and embeddings in `<index_name>_writeback_table`. These are additional tables; the original MIMIC tables are unchanged. Larger datasets take more time and embedding capacity.
+
+Run the same command to refresh after note changes. A patient-specific refresh updates that patient's indexed notes and retains other patients already indexed. `--all` refreshes the complete dataset. The script waits for the sync to finish.
+
+Example arguments for `search_notes_semantic`:
+
+```json
+{"subject_id": 10000032, "query": "Find notes suggesting a respiratory infection", "note_type": "radiology", "top_k": 3}
+```
+
+Optional `hadm_id` restricts results to a verified admission. `top_k` is 1–100, default 10. Follow `next_offset` with the same query and filters. Each note appears once, ranked by its best passage score. The tool checks the original note before returning its full text. Scores reflect similarity to the query; review the text to interpret the findings.
+
+Results cover indexed patients only. The tool considers up to 10,000 matching passages and reports `search_truncated` if that limit is reached. An unindexed patient returns no results. Repeated pages assume the index stays unchanged.
 
 Example arguments for `search_cohort`:
 
@@ -71,9 +101,23 @@ Both researcher tools accept `diagnosis_keyword`, `icd_code`, `icd_version`, `ge
 
 Dates use `YYYY-MM-DD` and filter the admission date, including both endpoints. They are the shifted dates stored in MIMIC. Age limits are inclusive integers from 0 to 120, applied to `age_at_admission = anchor_age + year(admittime) - anchor_year`. This is an approximate age. MIMIC replaces anchor ages over 89 with 91; these patients are marked `age_top_coded`. Age filters and statistics include those substituted values. See the [MIMIC age fields](https://mimic.mit.edu/docs/iv/modules/hosp/patients.html).
 
-`search_cohort` supports `limit` (1–100) and `offset`. Follow `next_offset` for more admissions. The overview covers the full matching cohort regardless of search page size. Gender counts use distinct patients; age statistics use admissions with an age value; top diagnoses include all coded diagnoses on matching admissions. Note statistics cover only notes linked to those admissions by both IDs, including notes dated outside the admission-date filter. For other notes belonging to a patient, use `search_patient_notes` with that patient's ID.
+`search_cohort` supports `limit` (1–100) and `offset`. Follow `next_offset` for more admissions. The overview covers the full matching cohort. Gender counts use distinct patients; age and length-of-stay statistics use admissions with valid values. Length of stay is the elapsed time from admission to discharge in days, including fractions. Missing or reversed dates are excluded from stay statistics. Top diagnoses include all coded diagnoses on matching admissions. Note statistics use verified admission links. For other notes, use `search_patient_notes` with the patient's ID.
 
 Use the returned `subject_id` and `hadm_id` with `get_patient_overview` or `get_evidence` to inspect a cohort member.
+
+### Cohort comparison
+
+Supply two sets of the same cohort filters:
+
+```json
+{"cohort_a": {"icd_code": "1970", "icd_version": 9, "gender": "F", "min_age": 50, "max_age": 70}, "cohort_b": {"icd_code": "1970", "icd_version": 9, "gender": "M", "min_age": 50, "max_age": 70}, "metrics": ["age", "length_of_stay", "diagnosis_prevalence"], "diagnosis": {"icd_code": "4019", "icd_version": 9}}
+```
+
+The default metrics are `age` and `length_of_stay`. For `diagnosis_prevalence`, specify the target in `diagnosis` using a keyword or an ICD code with its version. Prevalence refers to recorded diagnoses on the selected admission.
+
+Each patient contributes their earliest matching admission. Cohorts are limited to 10,000 patients each; narrow the filters if needed. Age uses Welch's t-test with a 95% confidence interval for the mean difference. Length of stay uses a two-sided Mann–Whitney U test; prevalence uses Fisher's exact test. Significance uses p-values adjusted by Holm's method across the metrics in that call, at a 0.05 threshold.
+
+If the cohorts share patients, the tool returns descriptive summaries without significance tests. Empty groups, too few observations and zero age variance are also labeled. Results are exploratory and do not adjust for confounding; shifted dates and top-coded ages still apply.
 
 Example arguments for `get_evidence`:
 
@@ -86,6 +130,14 @@ To retrieve one original note:
 ```json
 {"subject_id": 10000032, "evidence_type": "notes", "note_id": "10000032-RR-54"}
 ```
+
+To find original documentation mentioning a concept:
+
+```json
+{"subject_id": 10000032, "evidence_type": "notes", "concept": "pneumonia"}
+```
+
+`concept` is a case-insensitive literal text filter for `notes` or `diagnoses`. For related wording, use `search_notes_semantic` and then pass a returned note ID to `get_evidence`.
 
 `hadm_id` limits evidence to a verified admission for that patient. `note_id` is only used with `notes` and must belong to the selected patient and admission, if provided. Without `hadm_id`, notes with missing or unmatched admission IDs are retained and labeled with their link status. Results use `records`, `returned_count`, `has_more` and `next_offset`. The default page size is 20; `limit` can be 1–100. Follow `next_offset` to retrieve the remaining records.
 

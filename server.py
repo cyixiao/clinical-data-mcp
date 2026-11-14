@@ -1,4 +1,6 @@
+import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -12,6 +14,7 @@ from databricks.sdk.service.sql import StatementParameterListItem
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from pydantic import StrictInt
+from scipy import stats
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -69,6 +72,8 @@ def query(sql, values):
                 kind = column.type_name.value if column.type_name else column.type_text.upper()
                 if value is not None and kind in {"BYTE", "SHORT", "INT", "LONG", "BIGINT"}:
                     value = int(value)
+                elif value is not None and kind in {"FLOAT", "DOUBLE", "DECIMAL"}:
+                    value = float(value)
                 elif value is not None and kind in {"ARRAY", "STRUCT", "MAP", "BOOLEAN"}:
                     value = json.loads(value)
                 row[column.name] = value
@@ -83,7 +88,7 @@ def check_integer(value, name, minimum=1, maximum=2**63 - 1):
         raise ValueError(f"{name} must be an integer from {minimum} to {maximum}.")
 
 
-@mcp.tool(description="Search a patient's radiology or discharge notes by keyword, date or admission.")
+@mcp.tool(description="Search a patient's radiology or discharge notes by keyword, date or verified admission. Optional max_chars limits total original note text per page. A first note exceeding that budget is returned whole and flagged. Continue with next_offset.")
 def search_patient_notes(
     subject_id: StrictInt,
     note_type: str | None = None,
@@ -93,10 +98,13 @@ def search_patient_notes(
     hadm_id: StrictInt | None = None,
     limit: StrictInt = 20,
     offset: StrictInt = 0,
+    max_chars: StrictInt | None = None,
 ) -> dict[str, Any]:
     check_integer(subject_id, "subject_id")
     check_integer(limit, "limit", maximum=100)
     check_integer(offset, "offset", minimum=0, maximum=2**31 - 1)
+    if max_chars is not None:
+        check_integer(max_chars, "max_chars")
     values = {"subject_id": subject_id, "fetch_limit": limit + 1, "offset": offset}
     filters = []
     if hadm_id is not None:
@@ -157,12 +165,23 @@ def search_patient_notes(
         for detail in note["details"]:
             if detail["field_ordinal"] is not None:
                 detail["field_ordinal"] = int(detail["field_ordinal"])
-    has_more = len(rows) > limit
-    return {"subject_id": subject_id, "notes": rows[:limit], "returned_count": min(len(rows), limit),
-            "has_more": has_more, "next_offset": offset + limit if has_more else None}
+    page, total_chars = [], 0
+    for note in rows[:limit]:
+        size = len(note.get("text") or "")
+        if max_chars is not None and page and total_chars + size > max_chars:
+            break
+        page.append(note)
+        total_chars += size
+    has_more = len(rows) > len(page)
+    result = {"subject_id": subject_id, "notes": page, "returned_count": len(page),
+              "has_more": has_more, "next_offset": offset + len(page) if has_more else None}
+    if max_chars is not None:
+        result.update(max_chars=max_chars, returned_chars=total_chars,
+                      max_chars_exceeded=total_chars > max_chars)
+    return result
 
 
-@mcp.tool(description="Get patient details, admissions, coded diagnoses and note counts.")
+@mcp.tool(description="Get patient details, admissions, coded diagnoses and note counts. Notes with a missing admission ID may be inferred from the same patient's admission time range; inferred counts and dates are separate from verified counts. Multiple candidate admissions are reported in ambiguous_notes.")
 def get_patient_overview(subject_id: StrictInt, hadm_id: StrictInt | None = None) -> dict[str, Any]:
     check_integer(subject_id, "subject_id")
     if hadm_id is not None:
@@ -174,7 +193,7 @@ def get_patient_overview(subject_id: StrictInt, hadm_id: StrictInt | None = None
     if hadm_id is not None:
         values["hadm_id"] = hadm_id
         admission_filter += " AND a.hadm_id = :hadm_id"
-        note_filter = "n.hadm_id = :hadm_id AND a.subject_id = n.subject_id"
+        note_filter = "linked_hadm_id = :hadm_id AND admission_link_status IN ('matched', 'inferred_by_date')"
     admissions = query(f"""
         SELECT a.subject_id, a.hadm_id, a.admittime, a.dischtime,
                a.admission_type, a.discharge_location
@@ -190,39 +209,62 @@ def get_patient_overview(subject_id: StrictInt, hadm_id: StrictInt | None = None
         ORDER BY d.hadm_id, d.seq_num, d.icd_version, d.icd_code
     """, values)
     note_groups = query(f"""
-        WITH notes AS ({NOTES_SQL})
-        SELECT n.hadm_id, n.note_category, {LINK_STATUS} AS admission_link_status,
-               count(*) AS note_count, min(n.charttime) AS first_note_date,
-               max(n.charttime) AS last_note_date
-        FROM notes n LEFT JOIN admissions a ON n.hadm_id = a.hadm_id
+        WITH notes AS ({NOTES_SQL}), candidates AS (
+            SELECT n.note_id, n.note_category, count(DISTINCT a.hadm_id) AS candidate_count,
+                   min(a.hadm_id) AS inferred_hadm_id
+            FROM notes n JOIN admissions a ON n.subject_id = a.subject_id
+              AND n.charttime >= a.admittime AND n.charttime <= a.dischtime
+            WHERE n.hadm_id IS NULL
+            GROUP BY n.note_id, n.note_category
+        ), linked_notes AS (
+            SELECT n.*, CASE WHEN n.hadm_id IS NULL AND c.candidate_count = 1
+                        THEN c.inferred_hadm_id ELSE n.hadm_id END AS linked_hadm_id,
+                   CASE WHEN n.hadm_id IS NULL AND c.candidate_count = 1 THEN 'inferred_by_date'
+                        WHEN n.hadm_id IS NULL AND c.candidate_count > 1 THEN 'ambiguous_by_date'
+                        ELSE {LINK_STATUS} END AS admission_link_status,
+                   coalesce(c.candidate_count, 0) AS candidate_count
+            FROM notes n LEFT JOIN admissions a ON n.hadm_id = a.hadm_id
+            LEFT JOIN candidates c ON n.note_id = c.note_id AND n.note_category = c.note_category
+        )
+        SELECT linked_hadm_id AS hadm_id, note_category, admission_link_status, candidate_count,
+               count(*) AS note_count, min(charttime) AS first_note_date,
+               max(charttime) AS last_note_date
+        FROM linked_notes
         WHERE {note_filter}
-        GROUP BY n.hadm_id, n.note_category, {LINK_STATUS}
-        ORDER BY n.hadm_id NULLS FIRST, n.note_category
+        GROUP BY linked_hadm_id, note_category, admission_link_status, candidate_count
+        ORDER BY linked_hadm_id NULLS FIRST, note_category, admission_link_status, candidate_count
     """, values)
 
     by_admission = {row["hadm_id"]: row for row in admissions}
     for admission in admissions:
         admission["diagnoses"] = []
         admission["notes_by_type"] = {
-            kind: {"note_count": 0, "first_note_date": None, "last_note_date": None}
+            kind: {"note_count": 0, "first_note_date": None, "last_note_date": None,
+                   "note_count_inferred": 0, "first_note_date_inferred": None, "last_note_date_inferred": None}
             for kind in ("radiology", "discharge")
         }
     for diagnosis in diagnoses:
         by_admission[diagnosis.pop("hadm_id")]["diagnoses"].append(diagnosis)
-    unlinked = []
+    unlinked, ambiguous = [], []
     for group in note_groups:
         if group["admission_link_status"] == "matched":
-            by_admission[group["hadm_id"]]["notes_by_type"][group["note_category"]] = {
+            by_admission[group["hadm_id"]]["notes_by_type"][group["note_category"]].update({
                 key: group[key] for key in ("note_count", "first_note_date", "last_note_date")
-            }
+            })
+        elif group["admission_link_status"] == "inferred_by_date":
+            by_admission[group["hadm_id"]]["notes_by_type"][group["note_category"]].update({
+                key + "_inferred": group[key] for key in ("note_count", "first_note_date", "last_note_date")
+            })
+        elif group["admission_link_status"] == "ambiguous_by_date":
+            ambiguous.append(group)
         else:
             unlinked.append(group)
     return {"subject_id": subject_id, "patient_record_available": bool(patient),
             "patient": patient[0] if patient else None, "requested_hadm_id": hadm_id,
-            "admissions": admissions, "unlinked_notes": unlinked}
+            "admissions": admissions, "unlinked_notes": unlinked, "ambiguous_notes": ambiguous}
 
 
-@mcp.tool(description="Get source records behind a patient or cohort result. evidence_type: patient, admissions, diagnoses or notes. Use the subject_id from the result; optionally select a hadm_id or one note_id (notes only). Returns original rows, source table names and full note text, with pagination.")
+@mcp.tool(description="Get source records behind a patient or cohort result. evidence_type: patient, admissions, diagnoses or notes. Optional concept searches literal text in notes or diagnosis descriptions, case-insensitively. For paraphrases use search_notes_semantic, then retrieve its note IDs here. Returns original rows and source tables; a mention alone does not establish a diagnosis.")
 def get_evidence(
     subject_id: StrictInt,
     evidence_type: str,
@@ -230,6 +272,7 @@ def get_evidence(
     note_id: str | None = None,
     limit: StrictInt = 20,
     offset: StrictInt = 0,
+    concept: str | None = None,
 ) -> dict[str, Any]:
     check_integer(subject_id, "subject_id")
     check_integer(limit, "limit", maximum=100)
@@ -238,6 +281,11 @@ def get_evidence(
     if evidence_type not in {"patient", "admissions", "diagnoses", "notes"}:
         raise ValueError("evidence_type must be patient, admissions, diagnoses or notes.")
     values = {"subject_id": subject_id, "fetch_limit": limit + 1, "offset": offset}
+    if concept is not None:
+        concept = concept.strip()
+        if not concept or evidence_type not in {"notes", "diagnoses"}:
+            raise ValueError("concept requires text and evidence_type notes or diagnoses.")
+        values["concept"] = concept
     admission_filter = ""
     if hadm_id is not None:
         check_integer(hadm_id, "hadm_id")
@@ -264,6 +312,8 @@ def get_evidence(
         """
     elif evidence_type == "diagnoses":
         source_tables = ["diagnoses_icd", "d_icd_diagnoses"]
+        if concept is not None:
+            admission_filter += " AND instr(lower(x.long_title), lower(:concept)) > 0"
         sql = f"""
             SELECT d.*, x.long_title AS diagnosis_name
             FROM diagnoses_icd d JOIN admissions a
@@ -279,6 +329,8 @@ def get_evidence(
             where += " AND n.hadm_id = :hadm_id AND a.subject_id = n.subject_id"
         if note_id is not None:
             where += " AND n.note_id = :note_id"
+        if concept is not None:
+            where += " AND instr(lower(n.text), lower(:concept)) > 0"
         sql = f"""
             WITH notes AS ({NOTES_SQL})
             SELECT n.*, {LINK_STATUS} AS admission_link_status
@@ -294,8 +346,13 @@ def get_evidence(
             "next_offset": offset + limit if has_more else None}
 
 
-def cohort_query(diagnosis_keyword, icd_code, icd_version, gender, min_age, max_age, start_date, end_date):
+def cohort_query(diagnosis_keyword=None, icd_code=None, icd_version=None, gender=None,
+                 min_age=None, max_age=None, start_date=None, end_date=None):
     values, filters, diagnosis_filters = {}, [], []
+    for name, value in [("diagnosis_keyword", diagnosis_keyword), ("icd_code", icd_code),
+                        ("gender", gender), ("start_date", start_date), ("end_date", end_date)]:
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{name} must be text.")
     if diagnosis_keyword is not None:
         diagnosis_keyword = diagnosis_keyword.strip()
         if not diagnosis_keyword:
@@ -346,7 +403,10 @@ def cohort_query(diagnosis_keyword, icd_code, icd_version, gender, min_age, max_
     sql = f"""WITH cohort AS (
         SELECT a.subject_id, a.hadm_id, p.gender, p.anchor_age, p.anchor_year,
                {age} AS age_at_admission, p.anchor_age = 91 AS age_top_coded,
-               a.admittime, a.dischtime, a.admission_type
+               a.admittime, a.dischtime, a.admission_type,
+               CASE WHEN a.dischtime >= a.admittime
+                    THEN (unix_timestamp(a.dischtime) - unix_timestamp(a.admittime)) / CAST(86400 AS DOUBLE)
+                    ELSE NULL END AS length_of_stay_days
         FROM admissions a JOIN patients p ON a.subject_id = p.subject_id
         WHERE {where}
     )"""
@@ -378,7 +438,7 @@ def search_cohort(
             "has_more": has_more, "next_offset": offset + limit if has_more else None}
 
 
-@mcp.tool(description="Summarize the entire research cohort using the same filters as search_cohort. Returns distinct patient and admission counts, gender counts by patient, approximate age statistics by admission, admission dates, the ten most frequent coded diagnoses, and note counts/dates for matching admissions only. Diagnosis keywords search dictionary wording; codes match exactly with their version. Ages use anchor_age + admission year - anchor_year, including the deidentified 91 age group. Dates filter admission dates, not note dates. Omit filters to summarize all admissions with a patient record.")
+@mcp.tool(description="Summarize the entire research cohort using the same filters as search_cohort. Returns patient/admission counts, gender counts, approximate ages, length of stay in days, admission dates, top diagnoses and note availability. Missing or negative stays are excluded from stay statistics. Ages include the deidentified 91 age group. Dates filter admissions, not notes.")
 def get_cohort_overview(
     diagnosis_keyword: str | None = None,
     icd_code: str | None = None,
@@ -398,11 +458,18 @@ def get_cohort_overview(
                min(age_at_admission) AS min_age_at_admission,
                max(age_at_admission) AS max_age_at_admission,
                avg(age_at_admission) AS mean_age_at_admission,
-               count(DISTINCT CASE WHEN age_top_coded THEN subject_id END) AS age_top_coded_patient_count
+               count(DISTINCT CASE WHEN age_top_coded THEN subject_id END) AS age_top_coded_patient_count,
+               count(length_of_stay_days) AS admissions_with_length_of_stay,
+               min(length_of_stay_days) AS min_length_of_stay_days,
+               max(length_of_stay_days) AS max_length_of_stay_days,
+               avg(length_of_stay_days) AS mean_length_of_stay_days,
+               median(length_of_stay_days) AS median_length_of_stay_days
         FROM cohort
     """, values)[0]
-    if summary["mean_age_at_admission"] is not None:
-        summary["mean_age_at_admission"] = float(summary["mean_age_at_admission"])
+    for key in ["mean_age_at_admission", "min_length_of_stay_days", "max_length_of_stay_days",
+                "mean_length_of_stay_days", "median_length_of_stay_days"]:
+        if summary[key] is not None:
+            summary[key] = float(summary[key])
     genders = query(sql + """
         SELECT gender, count(DISTINCT subject_id) AS patient_count
         FROM cohort GROUP BY gender ORDER BY gender NULLS LAST
@@ -437,6 +504,203 @@ def get_cohort_overview(
     return {"filters": values, **summary, "patients_by_gender": genders,
             "top_diagnoses": diagnoses, "notes_by_type": notes_by_type,
             "note_scope": "Notes linked to matching admissions by both subject_id and hadm_id."}
+
+
+def comparison_rows(filters, diagnosis):
+    allowed = {"diagnosis_keyword", "icd_code", "icd_version", "gender",
+               "min_age", "max_age", "start_date", "end_date"}
+    if not isinstance(filters, dict) or set(filters) - allowed:
+        raise ValueError("Cohort filters must use the same filter names as search_cohort.")
+    sql, values = cohort_query(**filters)
+    indicator = "NULL"
+    if diagnosis is not None:
+        target_sql, target_values = cohort_query(**diagnosis)
+        target_sql = target_sql.replace("WITH cohort AS", ", target AS", 1)
+        target_sql = re.sub(r":([a-z_]+)", r":target_\1", target_sql)
+        sql += target_sql
+        values.update({"target_" + key: value for key, value in target_values.items()})
+        indicator = "EXISTS (SELECT 1 FROM target t WHERE t.subject_id = c.subject_id AND t.hadm_id = c.hadm_id)"
+    rows = query(sql + f""", ranked AS (
+        SELECT c.*, {indicator} AS diagnosis_present,
+               count(*) OVER () AS matching_admission_count,
+               row_number() OVER (PARTITION BY subject_id ORDER BY admittime NULLS LAST, hadm_id) AS rn
+        FROM cohort c
+    )
+        SELECT * FROM ranked WHERE rn = 1 ORDER BY subject_id LIMIT 10001
+    """, values)
+    if len(rows) > 10000:
+        raise ValueError("A cohort exceeds 10,000 patients. Use narrower filters for this comparison.")
+    return rows
+
+
+def numeric_summary(values):
+    if not values:
+        return {"n": 0, "mean": None, "median": None, "min": None, "max": None, "std": None}
+    ordered = sorted(values)
+    n = len(values)
+    mean = sum(values) / n
+    return {"n": n, "mean": mean, "median": (ordered[(n - 1) // 2] + ordered[n // 2]) / 2,
+            "min": ordered[0], "max": ordered[-1],
+            "std": math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1)) if n > 1 else None}
+
+
+@mcp.tool(description="Compare two cohorts using search_cohort filters. Metrics: age, length_of_stay, diagnosis_prevalence. For prevalence supply diagnosis with diagnosis_keyword or icd_code plus icd_version. Uses one earliest matching admission per patient, Welch's t-test for age, Mann-Whitney U for stay, and Fisher's exact test for prevalence. Overlapping patients suppress tests. Returns exploratory summaries, p-values, an age mean-difference CI and Holm-adjusted significance; not causal or clinical evidence.")
+def compare_cohorts(
+    cohort_a: dict[str, Any],
+    cohort_b: dict[str, Any],
+    metrics: list[str] | None = None,
+    diagnosis: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    metrics = ["age", "length_of_stay"] if metrics is None else metrics
+    if not metrics or len(set(metrics)) != len(metrics) or set(metrics) - {"age", "length_of_stay", "diagnosis_prevalence"}:
+        raise ValueError("Choose distinct metrics from age, length_of_stay and diagnosis_prevalence.")
+    if "diagnosis_prevalence" in metrics:
+        if not isinstance(diagnosis, dict) or set(diagnosis) - {"diagnosis_keyword", "icd_code", "icd_version"}:
+            raise ValueError("diagnosis must contain diagnosis_keyword or icd_code with icd_version.")
+        if not (diagnosis.get("diagnosis_keyword") or diagnosis.get("icd_code")):
+            raise ValueError("Specify the diagnosis whose prevalence should be compared.")
+        cohort_query(**diagnosis)
+    elif diagnosis is not None:
+        raise ValueError("diagnosis is only used with diagnosis_prevalence.")
+    for filters in (cohort_a, cohort_b):
+        allowed = {"diagnosis_keyword", "icd_code", "icd_version", "gender",
+                   "min_age", "max_age", "start_date", "end_date"}
+        if not isinstance(filters, dict) or set(filters) - allowed:
+            raise ValueError("Use search_cohort filter names in cohort_a and cohort_b.")
+        cohort_query(**filters)
+    groups = [comparison_rows(filters, diagnosis) for filters in (cohort_a, cohort_b)]
+    overlap = len({r["subject_id"] for r in groups[0]} & {r["subject_id"] for r in groups[1]})
+    results = {}
+    for metric in metrics:
+        item = {"test": None, "p_value": None, "p_value_adjusted": None,
+                "significant": None, "status": "ok"}
+        if metric == "diagnosis_prevalence":
+            counts = [sum(bool(r["diagnosis_present"]) for r in group) for group in groups]
+            for label, group, count in zip(("cohort_a", "cohort_b"), groups, counts):
+                item[label] = {"n": len(group), "positive": count,
+                               "proportion": count / len(group) if group else None}
+            if all(groups):
+                item["difference_a_minus_b"] = counts[0] / len(groups[0]) - counts[1] / len(groups[1])
+            if overlap:
+                item["status"] = "overlapping_patients"
+            elif not all(groups):
+                item["status"] = "insufficient_data"
+            else:
+                table = [[count, len(group) - count] for count, group in zip(counts, groups)]
+                item.update(test="Fisher exact (two-sided)", p_value=float(stats.fisher_exact(table).pvalue))
+        else:
+            column = "age_at_admission" if metric == "age" else "length_of_stay_days"
+            values = [[float(r[column]) for r in group if r[column] is not None
+                       and math.isfinite(float(r[column]))] for group in groups]
+            item["cohort_a"], item["cohort_b"] = [numeric_summary(v) for v in values]
+            item["unit"] = "years" if metric == "age" else "days"
+            item["missing_a"], item["missing_b"] = [len(g) - len(v) for g, v in zip(groups, values)]
+            if all(values):
+                item["mean_difference_a_minus_b"] = item["cohort_a"]["mean"] - item["cohort_b"]["mean"]
+            if overlap:
+                item["status"] = "overlapping_patients"
+            elif min(map(len, values)) < 2:
+                item["status"] = "insufficient_data"
+            elif metric == "age" and all(len(set(v)) == 1 for v in values):
+                item["status"] = "zero_variance"
+            elif metric == "age":
+                test = stats.ttest_ind(*values, equal_var=False)
+                interval = test.confidence_interval(confidence_level=0.95)
+                item.update(test="Welch t-test (two-sided)", p_value=float(test.pvalue),
+                            mean_difference_ci95=[float(interval.low), float(interval.high)])
+            else:
+                test = stats.mannwhitneyu(*values, alternative="two-sided", method="auto")
+                item.update(test="Mann-Whitney U (two-sided)", p_value=float(test.pvalue))
+        results[metric] = item
+    tested = sorted((r for r in results.values() if r["p_value"] is not None), key=lambda r: r["p_value"])
+    adjusted = 0.0
+    for i, item in enumerate(tested):
+        adjusted = min(1.0, max(adjusted, (len(tested) - i) * item["p_value"]))
+        item.update(p_value_adjusted=adjusted, significant=adjusted < 0.05)
+        item["interpretation"] = ("Exploratory difference detected after Holm adjustment." if adjusted < 0.05
+                                  else "No difference detected at the 0.05 Holm-adjusted threshold.")
+    for item in results.values():
+        if item["p_value"] is None:
+            item["interpretation"] = "Descriptive results only: " + item["status"].replace("_", " ") + "."
+    return {"cohort_a_filters": cohort_a, "cohort_b_filters": cohort_b, "diagnosis": diagnosis,
+            "analysis_unit": "One earliest matching admission per patient in each cohort.",
+            "cohort_a_patient_count": len(groups[0]), "cohort_b_patient_count": len(groups[1]),
+            "cohort_a_admission_count": groups[0][0]["matching_admission_count"] if groups[0] else 0,
+            "cohort_b_admission_count": groups[1][0]["matching_admission_count"] if groups[1] else 0,
+            "overlapping_patient_count": overlap,
+            "age_top_coded_patient_counts": [sum(bool(r["age_top_coded"]) for r in group) for group in groups],
+            "results": results, "multiple_testing": "Holm adjustment across the tests returned in this call.",
+            "limitations": "Exploratory, unadjusted for confounding. MIMIC dates are shifted and ages over 89 are top-coded. Prevalence uses recorded diagnoses in the selected admission; missing codes do not establish absence of disease."}
+
+
+@mcp.tool(description="Find a patient's notes by semantic similarity using a Databricks Vector Search index. Required subject_id and natural-language query; optional note_type, verified hadm_id, top_k (1-100, default 10), offset. Returns full original notes with best matching chunk and similarity score. Scores indicate retrieval relevance, not diagnostic certainty. Results cover the indexed data and at most 10,000 matching chunks.")
+def search_notes_semantic(
+    subject_id: StrictInt,
+    query: str,
+    note_type: str | None = None,
+    hadm_id: StrictInt | None = None,
+    top_k: StrictInt = 10,
+    offset: StrictInt = 0,
+) -> dict[str, Any]:
+    check_integer(subject_id, "subject_id")
+    check_integer(top_k, "top_k", maximum=100)
+    check_integer(offset, "offset", minimum=0, maximum=9999)
+    if not query.strip():
+        raise ValueError("query must contain text.")
+    filters = {"subject_id": subject_id}
+    if hadm_id is not None:
+        check_integer(hadm_id, "hadm_id")
+        filters["hadm_id"] = hadm_id
+    if note_type is not None:
+        note_type = note_type.strip().lower()
+        if note_type not in {"radiology", "discharge"}:
+            raise ValueError("note_type must be radiology or discharge.")
+        filters["note_category"] = note_type
+    index_name = os.environ.get("DATABRICKS_VECTOR_INDEX")
+    if not index_name:
+        raise RuntimeError("Set DATABRICKS_VECTOR_INDEX and run build_note_index.py before semantic search.")
+    api = workspace().vector_search_indexes
+    columns = ["note_id", "subject_id", "hadm_id", "note_category", "chunk_text", "text_sha256"]
+    response = api.query_index(index_name, columns, query_text=query.strip(),
+                               query_type="ANN", filters_json=json.dumps(filters), num_results=10000)
+    matches, chunk_count, tokens = {}, 0, set()
+    while True:
+        names = [c.name for c in response.manifest.columns]
+        for row in response.result.data_array or []:
+            result = dict(zip(names, row))
+            if any(result.get(key) != value for key, value in filters.items()):
+                raise RuntimeError("Vector index returned records outside the requested patient or admission.")
+            score = float(result["score"])
+            if not math.isfinite(score):
+                raise RuntimeError("Vector index returned an invalid similarity score.")
+            key = (result["note_category"], result["note_id"])
+            if key not in matches or score > matches[key]["score"]:
+                matches[key] = result | {"score": score}
+            chunk_count += 1
+        token = response.next_page_token
+        if not token:
+            break
+        if token in tokens:
+            raise RuntimeError("Vector index repeated a page token.")
+        tokens.add(token)
+        response = api.query_next_page(index_name, page_token=token)
+    ranked = sorted(matches.values(), key=lambda r: (-r["score"], r["note_category"], r["note_id"]))
+    page = ranked[offset:offset + top_k]
+    notes = []
+    for match in page:
+        evidence = get_evidence(subject_id, "notes", hadm_id=hadm_id, note_id=match["note_id"], limit=2)
+        originals = [r for r in evidence["records"] if r["note_category"] == match["note_category"]]
+        if len(originals) != 1:
+            raise RuntimeError("An indexed note no longer matches the source. Refresh the note index.")
+        note = originals[0]
+        if hashlib.sha256((note.get("text") or "").encode()).hexdigest() != match["text_sha256"]:
+            raise RuntimeError("An indexed note has changed. Refresh the note index before searching again.")
+        notes.append(note | {"similarity_score": match["score"], "matching_chunk": match["chunk_text"]})
+    has_more = offset + len(notes) < len(ranked)
+    return {"subject_id": subject_id, "query": query.strip(), "notes": notes, "returned_count": len(notes),
+            "has_more": has_more, "next_offset": offset + len(notes) if has_more else None,
+            "index_name": index_name, "candidate_chunks": chunk_count, "search_truncated": chunk_count >= 10000,
+            "search_scope": "Indexed notes only; the best 10,000 matching chunks are considered. Refresh after source changes."}
 
 
 if __name__ == "__main__":
