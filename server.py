@@ -18,7 +18,18 @@ from scipy import stats
 
 load_dotenv(Path(__file__).with_name(".env"))
 
-mcp = FastMCP("Clinical Data MIMIC Tools")
+mcp = FastMCP("Clinical Data MIMIC Tools", instructions=(
+    "Ask for subject_id when a patient is not identified; an admission ID alone is not sufficient for the patient tools. "
+    "For a broad or ambiguous disease name, look up candidate ICD titles and ask the user "
+    "to confirm the disease scope before retrieving a cohort. Primary cancer, secondary cancer "
+    "and history codes are different cohorts. A keyword or one code may cover only part of a disease. "
+    "Keep confirmed admission links separate from date-inferred links. "
+    "Use source IDs when explaining findings, and distinguish negative findings from evidence of disease. "
+    "When asked for original or whole notes, include the returned text verbatim in the visible answer. "
+    "Limit empty-result statements to the searched sources and filters. "
+    "For a comparison with several requested metrics, send those metrics together in one call. "
+    "When a tool fails, explain the failure before changing the search scope."
+), host=os.environ.get("MCP_HOST", "127.0.0.1"), port=int(os.environ.get("MCP_PORT", "8000")))
 
 NOTES_SQL = """
     SELECT 'radiology' AS note_category, * FROM radiology WHERE subject_id = :subject_id
@@ -30,11 +41,16 @@ LINK_STATUS = """CASE
     WHEN a.hadm_id IS NULL THEN 'unmatched'
     WHEN a.subject_id <> n.subject_id THEN 'patient_mismatch'
     ELSE 'matched' END"""
+COHORT_GUIDANCE = (
+    "For a broad disease request such as lung cancer, first look up ICD titles and ask the user "
+    "to choose the intended scope (for example primary, secondary or history). "
+    "Do not call this tool with a guessed disease scope or a broader keyword just to obtain matches. "
+)
 
 
 @lru_cache(maxsize=1)
 def workspace():
-    return WorkspaceClient(profile=os.environ["DATABRICKS_CONFIG_PROFILE"])
+    return WorkspaceClient(profile=os.environ.get("DATABRICKS_CONFIG_PROFILE"))
 
 
 def query(sql, values):
@@ -88,7 +104,7 @@ def check_integer(value, name, minimum=1, maximum=2**63 - 1):
         raise ValueError(f"{name} must be an integer from {minimum} to {maximum}.")
 
 
-@mcp.tool(description="Search a patient's radiology or discharge notes by keyword, date or verified admission. Optional max_chars limits total original note text per page. A first note exceeding that budget is returned whole and flagged. Continue with next_offset.")
+@mcp.tool(description="Search a patient's radiology or discharge notes by keyword, date or verified admission. Optional max_chars limits total original note text per page. A first note exceeding that budget is returned whole and flagged. Continue with next_offset. When asked to show whole notes, include the returned text in the visible answer and state whether another page is available.")
 def search_patient_notes(
     subject_id: StrictInt,
     note_type: str | None = None,
@@ -264,7 +280,7 @@ def get_patient_overview(subject_id: StrictInt, hadm_id: StrictInt | None = None
             "admissions": admissions, "unlinked_notes": unlinked, "ambiguous_notes": ambiguous}
 
 
-@mcp.tool(description="Get source records behind a patient or cohort result. evidence_type: patient, admissions, diagnoses or notes. Optional concept searches literal text in notes or diagnosis descriptions, case-insensitively. For paraphrases use search_notes_semantic, then retrieve its note IDs here. Returns original rows and source tables; a mention alone does not establish a diagnosis.")
+@mcp.tool(description="Get source records behind a patient or cohort result. evidence_type: patient, admissions, diagnoses or notes. Optional concept searches literal text in notes or diagnosis descriptions, case-insensitively. For paraphrases use search_notes_semantic, then retrieve its note IDs here. Returns original rows and source tables; a mention alone does not establish a diagnosis. If the user asks for original note text, quote the returned text verbatim in the visible answer instead of only summarizing it or pointing to a tool result.")
 def get_evidence(
     subject_id: StrictInt,
     evidence_type: str,
@@ -449,7 +465,7 @@ def cohort_query(diagnosis_keyword=None, icd_code=None, icd_version=None, gender
     return sql, values
 
 
-@mcp.tool(description="Find a research cohort, one row per matching admission, with patient and admission IDs. Filter by diagnosis dictionary wording (literal substring), exact ICD code plus version, F/M gender, approximate age at admission, or inclusive admission dates (YYYY-MM-DD). All filters apply to the same admission. Ages use anchor_age + admission year - anchor_year; age_top_coded marks patients whose anchor age was replaced with 91. Results are paginated; use the same filters with get_cohort_overview for full-cohort statistics.")
+@mcp.tool(description=COHORT_GUIDANCE + "Find a research cohort, one row per matching admission, with patient and admission IDs. Filter by diagnosis dictionary wording (literal substring), exact ICD code plus version, F/M gender, approximate age at admission, or inclusive admission dates (YYYY-MM-DD). All filters apply to the same admission. Ages use anchor_age + admission year - anchor_year; age_top_coded marks patients whose anchor age was replaced with 91. Results are paginated; use the same filters with get_cohort_overview for full-cohort statistics.")
 def search_cohort(
     diagnosis_keyword: str | None = None,
     icd_code: str | None = None,
@@ -474,7 +490,7 @@ def search_cohort(
             "has_more": has_more, "next_offset": offset + limit if has_more else None}
 
 
-@mcp.tool(description="Summarize the entire research cohort using the same filters as search_cohort. Returns patient/admission counts, gender counts, approximate ages, length of stay in days, admission dates, top diagnoses and note availability. Missing or negative stays are excluded from stay statistics. Ages include the deidentified 91 age group. Dates filter admissions, not notes.")
+@mcp.tool(description=COHORT_GUIDANCE + "Summarize the entire research cohort using the same filters as search_cohort. Returns patient/admission counts, gender counts, approximate ages, length of stay in days, admission dates, top diagnoses and note availability. Missing or negative stays are excluded from stay statistics. Ages include the deidentified 91 age group. Dates filter admissions, not notes.")
 def get_cohort_overview(
     diagnosis_keyword: str | None = None,
     icd_code: str | None = None,
@@ -580,7 +596,7 @@ def numeric_summary(values):
             "std": math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1)) if n > 1 else None}
 
 
-@mcp.tool(description="Compare two cohorts using search_cohort filters. Metrics: age, length_of_stay, diagnosis_prevalence. For prevalence supply diagnosis with diagnosis_keyword or icd_code plus icd_version. Uses one earliest matching admission per patient, Welch's t-test for age, Mann-Whitney U for stay, and Fisher's exact test for prevalence. Overlapping patients suppress tests. Returns exploratory summaries, p-values, an age mean-difference CI and Holm-adjusted significance; not causal or clinical evidence.")
+@mcp.tool(description=COHORT_GUIDANCE + "Compare two cohorts using search_cohort filters. Metrics: age, length_of_stay, diagnosis_prevalence. For prevalence supply diagnosis with diagnosis_keyword or icd_code plus icd_version. Uses one earliest matching admission per patient, Welch's t-test for age, Mann-Whitney U for stay, and Fisher's exact test for prevalence. Overlapping patients suppress tests. Returns exploratory summaries, p-values, an age mean-difference CI and Holm-adjusted significance. Holm adjusts for multiple tests, not confounders; no covariate adjustment is performed. These are exploratory comparisons, not causal or clinical evidence.")
 def compare_cohorts(
     cohort_a: dict[str, Any],
     cohort_b: dict[str, Any],
@@ -669,7 +685,7 @@ def compare_cohorts(
             "limitations": "Exploratory, unadjusted for confounding. MIMIC dates are shifted and ages over 89 are top-coded. Prevalence uses recorded diagnoses in the selected admission; missing codes do not establish absence of disease."}
 
 
-@mcp.tool(description="Find a patient's notes by semantic similarity using a Databricks Vector Search index. Required subject_id and natural-language query; optional note_type, verified hadm_id, top_k (1-100, default 10), offset. Returns full original notes with best matching chunk and similarity score. Scores indicate retrieval relevance, not diagnostic certainty. Results cover the indexed data and at most 10,000 matching chunks.")
+@mcp.tool(description="Find a patient's notes by semantic similarity using a Databricks Vector Search index. Required subject_id and natural-language query; optional note_type, verified hadm_id, top_k (1-100, default 10), offset. Returns full original notes with best matching chunk and similarity score. Scores indicate retrieval relevance, not diagnostic certainty. For a next page, keep the exact query and filters unchanged and use next_offset. A different query starts at offset 0. Results cover the indexed data and at most 10,000 matching chunks. Do not infer the contents of unreviewed pages. Limit conclusions to the returned notes: top-k retrieval cannot establish that all patient notes lack a finding or that a patient does not have a disease.")
 def search_notes_semantic(
     subject_id: StrictInt,
     query: str,
@@ -740,4 +756,4 @@ def search_notes_semantic(
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    mcp.run(transport=os.environ.get("MCP_TRANSPORT", "stdio"))

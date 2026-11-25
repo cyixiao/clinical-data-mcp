@@ -42,6 +42,16 @@ Start the server:
 
 The server waits for MCP requests. To connect a client, use `mcp_client_config.json` with this folder as the client's server working directory. Its paths are relative to this folder.
 
+For a Streamable HTTP client, start the same server with:
+
+```sh
+MCP_TRANSPORT=streamable-http ./run_mcp.sh
+```
+
+The default endpoint is `http://127.0.0.1:8000/mcp`. Set `MCP_HOST` and `MCP_PORT` for the deployment environment. The institution's authenticated service or gateway must control access to this endpoint before it is exposed to other users. The server itself does not define researcher/admin permissions.
+
+For platform-provided Databricks credentials, leave `DATABRICKS_CONFIG_PROFILE` unset and omit any local `.env` profile value. The SDK can then use the credentials supplied by that environment. Local CLI profiles continue to work as before.
+
 Example arguments for `search_patient_notes`:
 
 ```json
@@ -80,9 +90,9 @@ Example arguments for `search_notes_semantic`:
 {"subject_id": 10000032, "query": "Find notes suggesting a respiratory infection", "note_type": "radiology", "top_k": 3}
 ```
 
-Optional `hadm_id` restricts results to a verified admission. `top_k` is 1–100, default 10. Follow `next_offset` with the same query and filters. Each note appears once, ranked by its best passage score. The tool checks the original note before returning its full text. Scores reflect similarity to the query; review the text to interpret the findings.
+Optional `hadm_id` restricts results to a verified admission. `top_k` is 1–100, default 10. Follow `next_offset` with the same query and filters. Start a changed query at `offset=0`. Each note appears once, ranked by its best passage score. The tool checks the original note before returning its full text. Scores reflect similarity to the query; review the text to interpret the findings.
 
-Results cover indexed patients only. The tool considers up to 10,000 matching passages and reports `search_truncated` if that limit is reached. An unindexed patient returns no results. Repeated pages assume the index stays unchanged.
+Results cover indexed patients only. The tool considers up to 10,000 matching passages and reports `search_truncated` if that limit is reached. An unindexed patient returns no results. Repeated pages assume the index stays unchanged. A top-k search cannot establish that a finding is absent from all patient notes.
 
 ### ICD code lookup
 
@@ -95,6 +105,8 @@ Look up a disease name before selecting codes for a cohort:
 `search_icd_codes` queries `d_icd_diagnoses`. All words must appear in the English diagnosis title, in any order and ignoring case. Exact title matches come first, followed by other matches ordered by version and code. Optional `icd_version` selects `9` or `10`; omit it to search both. `limit` is 1–100, default 20. Follow `next_offset` with the same name and version to get more codes.
 
 Each entry in `codes` contains `icd_code`, `icd_version` and `long_title`, as stored in the dictionary. Read the full titles to choose the intended diagnosis. Everyday names and abbreviations may need a medical synonym; for example, try `"malignant neoplasm lung"` for lung cancer. The tool does not expand synonyms itself. A dictionary match does not guarantee that patients have that code.
+
+For broad disease names, confirm the intended scope before retrieving a cohort. For example, primary lung cancer, cancer that has spread to the lung, and a history of lung cancer use different codes. The server includes this guidance for the model, along with asking for missing patient IDs and keeping all requested comparison metrics in one call.
 
 Pass a selected code and its version to `search_cohort`, `get_cohort_overview` or a filter set in `compare_cohorts`. Each current cohort filter accepts one code at a time; a broad disease can require several separate code queries.
 
@@ -157,3 +169,5 @@ To find original documentation mentioning a concept:
 `hadm_id` limits evidence to a verified admission for that patient. `note_id` is only used with `notes` and must belong to the selected patient and admission, if provided. Without `hadm_id`, notes with missing or unmatched admission IDs are retained and labeled with their link status. Results use `records`, `returned_count`, `has_more` and `next_offset`. The default page size is 20; `limit` can be 1–100. Follow `next_offset` to retrieve the remaining records.
 
 Evidence is read from the current database using the supplied IDs. To check a filtered search, use the note IDs from that search. The tool does not store earlier calls or decide whether a generated statement is correct.
+
+The model is instructed to show the returned text when the user asks for the original note. Empty-result answers should refer to the sources and filters that were searched.
