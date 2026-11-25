@@ -6,11 +6,11 @@ Eight tools for finding ICD codes, searching MIMIC records, summarizing patients
 
 - **`search_patient_notes`** finds a patient's radiology reports and discharge summaries by note type, date, keyword or admission ID. It returns original text, IDs and dates, newest first. Optional `max_chars` limits the amount of note text per page.
 - **`get_patient_overview`** returns patient information, admissions, recorded diagnoses, and note counts and date ranges. For notes missing an admission ID, it checks whether the note date falls within one of that patient's admissions. Inferred counts are separate from verified counts.
-- **`search_notes_semantic`** searches a patient's notes by meaning using a Databricks vector index. It returns full original notes, their IDs and dates, a matching passage and similarity scores.
+- **`search_notes_semantic`** searches a patient's notes by meaning. Hybrid search combines keywords, medical embeddings and a medical reranker over current source notes. It returns full original notes, IDs, dates, matching passages and relevance scores. Databricks vector search remains available.
 - **`search_icd_codes`** looks up disease names in the MIMIC diagnosis dictionary and returns candidate ICD codes, versions and full titles. It searches both ICD-9 and ICD-10 unless a version is specified.
 - **`search_cohort`** finds admissions matching diagnosis, gender, age and admission date filters. Each row contains a patient ID and admission ID, demographic fields and admission dates. Results are ordered by patient ID and admission ID, with 20 admissions per page by default.
 - **`get_cohort_overview`** summarizes all admissions matching the same filters. It returns patient and admission counts, gender counts, age and length-of-stay statistics, the ten most frequent coded diagnoses, and note availability.
-- **`compare_cohorts`** compares two cohorts on age, length of stay or the prevalence of a specified recorded diagnosis. It returns summary statistics, statistical tests, p-values and significance flags.
+- **`compare_cohorts`** compares two cohorts on age, length of stay or the prevalence of a specified recorded diagnosis. It returns summary statistics, effect sizes, confidence intervals and statistical tests. Optional age/sex standardization and analysis fingerprints support repeatable comparisons.
 - **`get_evidence`** retrieves original `patient`, `admissions`, `diagnoses` or `notes` records. Optional `concept` searches note text or diagnosis descriptions for a literal phrase.
 
 The tools use MIMIC tables in Databricks. Patient tools require `subject_id`; cohort tools use cohort filters.
@@ -72,6 +72,29 @@ Example arguments for `get_patient_overview`:
 
 ### Semantic note search
 
+For hybrid search, install the optional dependencies and download the medical models once:
+
+```sh
+.venv/bin/python -m pip install -r requirements-retrieval.txt
+.venv/bin/python prepare_retrieval_models.py --output data/retrieval_models
+```
+
+Set `MCP_RETRIEVAL_MODEL_DIR=data/retrieval_models` in `.env`. The server resolves this path from its working directory. Model files stay on the server computer; patient text is not sent to a model API for retrieval. The returned notes go to the MCP client that requested them.
+
+```json
+{"subject_id": 10000032, "query": "Find procedures that removed fluid from the abdomen", "note_type": "radiology", "method": "hybrid", "top_k": 3, "max_chars": 12000}
+```
+
+Hybrid search reads all current notes within the requested patient and optional admission/type filters. It divides text into overlapping passages, combines BM25 keyword matches with MedCPT medical embeddings, and reranks candidates with MedCPT's cross-encoder. The models are pinned to specific versions. A source fingerprint invalidates the in-memory patient index when its input changes. Up to four patient scopes are cached per server process.
+
+Each returned note contains its original text, best `matching_chunk`, character offsets, scores and admission-link status. Negative and uncertain statements remain unchanged. Scores measure relevance; they are not diagnostic probabilities. The optional text budget preserves whole notes, including a first note that exceeds the budget.
+
+For another page, send the same question and filters with `next_offset` as `offset` and `search_id` as `expected_search_id`. If source information changes, the tool asks you to start again. Questions must fit the medical query encoder's 64-token limit. A scope above 5,000 notes, 10 million characters or 20,000 passages is rejected; narrow it by admission or note type. The keyword and dense stages each contribute up to 100 passages. Their union supplies up to 200 reranking candidates, with at most three passages per note. The final order combines the fused retrieval rank and reranker rank. These limits are reported in the output.
+
+`method="auto"` is the default: it selects hybrid when `MCP_RETRIEVAL_MODEL_DIR` is set, otherwise it selects the Databricks vector index. Hybrid failures are returned to the client without silently switching methods. Specify `method="vector"` to use the index described below.
+
+#### Databricks vector index
+
 Set the three vector-search values in `.env`. Use an index name in the form `catalog.schema.mcp_note_index`, with letters, numbers and underscores in each part. The default embedding model is `databricks-gte-large-en`.
 
 Build a small index first:
@@ -92,7 +115,7 @@ Example arguments for `search_notes_semantic`:
 
 Optional `hadm_id` restricts results to a verified admission. `top_k` is 1–100, default 10. Follow `next_offset` with the same query and filters. Start a changed query at `offset=0`. Each note appears once, ranked by its best passage score. The tool checks the original note before returning its full text. Scores reflect similarity to the query; review the text to interpret the findings.
 
-Results cover indexed patients only. The tool considers up to 10,000 matching passages and reports `search_truncated` if that limit is reached. An unindexed patient returns no results. Repeated pages assume the index stays unchanged. A top-k search cannot establish that a finding is absent from all patient notes.
+In vector mode, results cover indexed patients only. The tool considers up to 10,000 matching passages and reports `search_truncated` if that limit is reached. An unindexed patient returns no results. Repeated pages assume the index stays unchanged. A top-k search cannot establish that a finding is absent from all patient notes.
 
 ### ICD code lookup
 
@@ -144,7 +167,13 @@ The default metrics are `age` and `length_of_stay`. For `diagnosis_prevalence`, 
 
 Each patient contributes their earliest matching admission. Cohorts are limited to 10,000 patients each; narrow the filters if needed. Age uses Welch's t-test with a 95% confidence interval for the mean difference. Length of stay uses a two-sided Mann–Whitney U test; prevalence uses Fisher's exact test. Significance uses p-values adjusted by Holm's method across the metrics in that call, at a 0.05 threshold.
 
-If the cohorts share patients, the tool returns descriptive summaries without significance tests. Empty groups, too few observations and zero age variance are also labeled. Results are exploratory and do not adjust for confounding; shifted dates and top-coded ages still apply.
+The output includes Hedges' g for age, a rank-biserial effect and bootstrap median-difference interval for stay, and a risk difference with a Newcombe interval for recorded-diagnosis prevalence. Effect directions are A minus B. Missing values have metric-specific denominators.
+
+To compare groups with a common age/sex composition, add `"stratify_by": ["age_band", "gender"]`, or select either field. Ten-year age bands are used; top-coded ages have their own stratum. Only strata with at least two valid patients in each cohort contribute. The tool weights those strata by their pooled population and returns standardized means, differences, intervals, counts and exclusions. If comparing women with men, use age bands alone: sex strata would have no patients in common. Standardization describes an association within the supported strata and does not account for unmeasured confounders. Continuous outcomes use bootstrap intervals; binary outcomes use conservative binomial bounds that retain uncertainty when a stratum has no events. Degenerate bootstrap intervals are flagged. Intervals are pointwise across metrics, conditional on observed weights, and separate from the Holm-adjusted primary tests.
+
+`reproducibility` includes the analysis plan, implementation fingerprint, package versions, selected-data fingerprint and `analysis_id`. Pass that ID as `expected_analysis_id` when repeating the same comparison. Changed inputs or analysis rules are rejected for review. The fingerprint describes the values consumed; it is not a database snapshot or an access-control mechanism.
+
+If cohorts share patients, the tool returns descriptive summaries without independent-group tests or standardized inference. Empty groups, too few observations and zero age variance are labeled. Shifted dates and top-coded ages still apply.
 
 Example arguments for `get_evidence`:
 

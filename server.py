@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 from pydantic import StrictInt
 from scipy import stats
+from cohort_analysis import add_analysis_details
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -590,19 +591,28 @@ def numeric_summary(values):
         return {"n": 0, "mean": None, "median": None, "min": None, "max": None, "std": None}
     ordered = sorted(values)
     n = len(values)
-    mean = sum(values) / n
+    mean = math.fsum(ordered) / n
     return {"n": n, "mean": mean, "median": (ordered[(n - 1) // 2] + ordered[n // 2]) / 2,
             "min": ordered[0], "max": ordered[-1],
-            "std": math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1)) if n > 1 else None}
+            "std": math.sqrt(math.fsum((v - mean) ** 2 for v in ordered) / (n - 1)) if n > 1 else None}
 
 
-@mcp.tool(description=COHORT_GUIDANCE + "Compare two cohorts using search_cohort filters. Metrics: age, length_of_stay, diagnosis_prevalence. For prevalence supply diagnosis with diagnosis_keyword or icd_code plus icd_version. Uses one earliest matching admission per patient, Welch's t-test for age, Mann-Whitney U for stay, and Fisher's exact test for prevalence. Overlapping patients suppress tests. Returns exploratory summaries, p-values, an age mean-difference CI and Holm-adjusted significance. Holm adjusts for multiple tests, not confounders; no covariate adjustment is performed. These are exploratory comparisons, not causal or clinical evidence.")
+@mcp.tool(description=COHORT_GUIDANCE + "Compare two cohorts using search_cohort filters. Metrics: age, length_of_stay, diagnosis_prevalence. For prevalence supply diagnosis with diagnosis_keyword or icd_code plus icd_version. Uses one earliest matching admission per patient, Welch's t-test for age, Mann-Whitney U for stay, and Fisher's exact test for prevalence. Overlapping patients suppress tests. Returns exploratory summaries, effect sizes, confidence intervals and Holm-adjusted p-values. Optional stratify_by=[age_band, gender] also standardizes to pooled common strata with support diagnostics; this is an association, not a causal estimate. Reproducibility includes analysis_id and input fingerprints; pass expected_analysis_id to reject changed inputs or plans.")
 def compare_cohorts(
     cohort_a: dict[str, Any],
     cohort_b: dict[str, Any],
     metrics: list[str] | None = None,
     diagnosis: dict[str, Any] | None = None,
+    stratify_by: list[str] | None = None,
+    expected_analysis_id: str | None = None,
 ) -> dict[str, Any]:
+    if stratify_by is not None and (not isinstance(stratify_by, list)
+            or any(not isinstance(x, str) for x in stratify_by)
+            or len(set(stratify_by)) != len(stratify_by)
+            or set(stratify_by) - {"age_band", "gender"}):
+        raise ValueError("stratify_by may contain age_band and gender, once each.")
+    if expected_analysis_id is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_analysis_id):
+        raise ValueError("expected_analysis_id must be a prior 64-character analysis ID.")
     metrics = ["age", "length_of_stay"] if metrics is None else metrics
     if not metrics or len(set(metrics)) != len(metrics) or set(metrics) - {"age", "length_of_stay", "diagnosis_prevalence"}:
         raise ValueError("Choose distinct metrics from age, length_of_stay and diagnosis_prevalence.")
@@ -642,8 +652,8 @@ def compare_cohorts(
                 item.update(test="Fisher exact (two-sided)", p_value=float(stats.fisher_exact(table).pvalue))
         else:
             column = "age_at_admission" if metric == "age" else "length_of_stay_days"
-            values = [[float(r[column]) for r in group if r[column] is not None
-                       and math.isfinite(float(r[column]))] for group in groups]
+            values = [sorted(float(r[column]) for r in group if r[column] is not None
+                       and math.isfinite(float(r[column]))) for group in groups]
             item["cohort_a"], item["cohort_b"] = [numeric_summary(v) for v in values]
             item["unit"] = "years" if metric == "age" else "days"
             item["missing_a"], item["missing_b"] = [len(g) - len(v) for g, v in zip(groups, values)]
@@ -674,7 +684,7 @@ def compare_cohorts(
     for item in results.values():
         if item["p_value"] is None:
             item["interpretation"] = "Descriptive results only: " + item["status"].replace("_", " ") + "."
-    return {"cohort_a_filters": cohort_a, "cohort_b_filters": cohort_b, "diagnosis": diagnosis,
+    output = {"cohort_a_filters": cohort_a, "cohort_b_filters": cohort_b, "diagnosis": diagnosis,
             "analysis_unit": "One earliest matching admission per patient in each cohort.",
             "cohort_a_patient_count": len(groups[0]), "cohort_b_patient_count": len(groups[1]),
             "cohort_a_admission_count": groups[0][0]["matching_admission_count"] if groups[0] else 0,
@@ -682,10 +692,12 @@ def compare_cohorts(
             "overlapping_patient_count": overlap,
             "age_top_coded_patient_counts": [sum(bool(r["age_top_coded"]) for r in group) for group in groups],
             "results": results, "multiple_testing": "Holm adjustment across the tests returned in this call.",
-            "limitations": "Exploratory, unadjusted for confounding. MIMIC dates are shifted and ages over 89 are top-coded. Prevalence uses recorded diagnoses in the selected admission; missing codes do not establish absence of disease."}
+            "limitations": "Primary tests are unadjusted for confounding. Optional standardized_analysis accounts only for its listed strata. MIMIC dates are shifted and ages over 89 are top-coded. Prevalence uses recorded diagnoses in the selected admission; missing codes do not establish absence of disease."}
+    return add_analysis_details(groups, output, [cohort_query(**f)[1] for f in (cohort_a, cohort_b)],
+                                stratify_by, expected_analysis_id)
 
 
-@mcp.tool(description="Find a patient's notes by semantic similarity using a Databricks Vector Search index. Required subject_id and natural-language query; optional note_type, verified hadm_id, top_k (1-100, default 10), offset. Returns full original notes with best matching chunk and similarity score. Scores indicate retrieval relevance, not diagnostic certainty. For a next page, keep the exact query and filters unchanged and use next_offset. A different query starts at offset 0. Results cover the indexed data and at most 10,000 matching chunks. Do not infer the contents of unreviewed pages. Limit conclusions to the returned notes: top-k retrieval cannot establish that all patient notes lack a finding or that a patient does not have a disease.")
+@mcp.tool(description="Search one patient's notes by meaning. method=auto selects hybrid when local medical models are configured, otherwise the Databricks vector index. Hybrid searches the patient's current source notes with BM25, medical embeddings and a medical reranker, then returns original text and the matching passage. Optional note_type, verified hadm_id, top_k, offset and max_chars. Preserve negative and uncertain findings when explaining evidence; relevance scores are not probabilities or diagnoses. For another page keep the query and filters unchanged and pass expected_search_id for hybrid search. Candidate retrieval cannot establish absence of disease or exhaustively prove a negative finding.")
 def search_notes_semantic(
     subject_id: StrictInt,
     query: str,
@@ -693,12 +705,23 @@ def search_notes_semantic(
     hadm_id: StrictInt | None = None,
     top_k: StrictInt = 10,
     offset: StrictInt = 0,
+    method: str = "auto",
+    max_chars: StrictInt | None = None,
+    expected_search_id: str | None = None,
 ) -> dict[str, Any]:
     check_integer(subject_id, "subject_id")
     check_integer(top_k, "top_k", maximum=100)
     check_integer(offset, "offset", minimum=0, maximum=9999)
     if not query.strip():
         raise ValueError("query must contain text.")
+    if len(query)>2000:
+        raise ValueError("Keep the search question within 2,000 characters.")
+    if method not in {"auto", "hybrid", "vector"}:
+        raise ValueError("method must be auto, hybrid or vector.")
+    if max_chars is not None:
+        check_integer(max_chars,"max_chars")
+    if expected_search_id is not None and not re.fullmatch(r"[0-9a-f]{64}",expected_search_id):
+        raise ValueError("expected_search_id must be a prior 64-character search ID.")
     filters = {"subject_id": subject_id}
     if hadm_id is not None:
         check_integer(hadm_id, "hadm_id")
@@ -708,6 +731,12 @@ def search_notes_semantic(
         if note_type not in {"radiology", "discharge"}:
             raise ValueError("note_type must be radiology or discharge.")
         filters["note_category"] = note_type
+    if method == "auto":
+        method = "hybrid" if os.environ.get("MCP_RETRIEVAL_MODEL_DIR") else "vector"
+    if method == "hybrid":
+        return hybrid_notes(subject_id,query.strip(),filters,top_k,offset,max_chars,expected_search_id)
+    if expected_search_id is not None or max_chars is not None:
+        raise ValueError("expected_search_id and max_chars are supported by hybrid search. Select method=hybrid.")
     index_name = os.environ.get("DATABRICKS_VECTOR_INDEX")
     if not index_name:
         raise RuntimeError("Set DATABRICKS_VECTOR_INDEX and run build_note_index.py before semantic search.")
@@ -753,6 +782,51 @@ def search_notes_semantic(
             "has_more": has_more, "next_offset": offset + len(notes) if has_more else None,
             "index_name": index_name, "candidate_chunks": chunk_count, "search_truncated": chunk_count >= 10000,
             "search_scope": "Indexed notes only; the best 10,000 matching chunks are considered. Refresh after source changes."}
+
+
+def hybrid_notes(subject_id, question, filters, top_k, offset, max_chars, expected_search_id):
+    from retrieval import patient_search, MODEL_REVISIONS, SEARCH_CONFIG
+    conditions = []
+    if "hadm_id" in filters:
+        conditions.append("n.hadm_id = :hadm_id AND a.subject_id = n.subject_id")
+    if "note_category" in filters:
+        conditions.append("n.note_category = :note_category")
+    where = " AND ".join(conditions) or "TRUE"
+    rows = query(f"""
+        WITH notes AS ({NOTES_SQL})
+        SELECT n.*, {LINK_STATUS} AS admission_link_status
+        FROM notes n LEFT JOIN admissions a ON n.hadm_id = a.hadm_id
+        WHERE {where} ORDER BY n.note_category, n.note_id LIMIT 5001
+    """,filters)
+    if len(rows)>5000 or sum(len(r.get("text") or "") for r in rows)>10_000_000:
+        raise ValueError("This patient scope exceeds the local search budget. Choose one admission or note type.")
+    if any(any(row.get(k)!=v for k,v in filters.items()) for row in rows):
+        raise RuntimeError("The source returned notes outside the requested patient scope.")
+    if len({(r['note_category'],r['note_id']) for r in rows})!=len(rows):
+        raise RuntimeError("Duplicate note identifiers in the source; repair them before searching.")
+    scope_hash=hashlib.sha256(json.dumps({"question":question,"filters":filters,"rows":rows,
+        "models":MODEL_REVISIONS,"search_config":SEARCH_CONFIG},
+        sort_keys=True,separators=(",",":"),default=str).encode()).hexdigest()
+    if expected_search_id is not None and scope_hash!=expected_search_id:
+        raise ValueError("The source or search changed. Start at offset 0 without expected_search_id.")
+    matches,metadata = patient_search(rows,question) if rows else ([],{"method":"hybrid","source_notes":0,"source_chunks":0})
+    notes=[];characters=0
+    for match in matches[offset:offset+top_k]:
+        note=rows[match['document']]
+        text=note.get('text') or ''
+        if text[match['chunk_start']:match['chunk_end']]!=match['matching_chunk']:
+            raise RuntimeError("The returned passage does not match the original note.")
+        if max_chars is not None and notes and characters+len(text)>max_chars:
+            break
+        notes.append(note|{key:value for key,value in match.items() if key!='document'})
+        characters+=len(text)
+    has_more=offset+len(notes)<len(matches)
+    return {"subject_id":subject_id,"query":question,"method":"hybrid","notes":notes,
+            "returned_count":len(notes),"has_more":has_more,"next_offset":offset+len(notes) if has_more else None,
+            "search_id":scope_hash,"retrieval":metadata,"returned_chars":characters,"max_chars":max_chars,
+            "max_chars_exceeded":max_chars is not None and characters>max_chars,
+            "search_scope":"All notes in the requested patient scope feed retrieval; the candidate passage budget limits ranking. Original text is returned whole.",
+            "interpretation":"These are ranked candidate passages, including possible negative or uncertain findings. Inspect the original wording before making a claim."}
 
 
 if __name__ == "__main__":
