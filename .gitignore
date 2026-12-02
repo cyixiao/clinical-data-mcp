@@ -13,3 +13,7 @@ data/
 *.csv.gz
 *.parquet
 *.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.jsonl

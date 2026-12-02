@@ -42,15 +42,47 @@ Start the server:
 
 The server waits for MCP requests. To connect a client, use `mcp_client_config.json` with this folder as the client's server working directory. Its paths are relative to this folder.
 
-For a Streamable HTTP client, start the same server with:
+Local use is through stdio. Each person signs in with their own Databricks CLI profile. The server checks the SQL user identity and applies that user's table permissions. Local mode cannot serve tools over HTTP with the owner's credentials. For a shared service, see **Hosted use** below.
+
+## Access, privacy and audit
+
+Every MCP tool response includes an access notice: the output reflects the current user's Databricks permissions and may be incomplete. The data owner can help with missing access.
+
+Research cohorts below 11 patients return a suppression marker instead of rows or exact counts. This includes empty cohorts, so the marker does not confirm whether any patient matched. Larger summaries hide small cells and their complements together. Corresponding percentages, intervals, tests and sparse standardized results are withheld when they could expose hidden cells. The researcher role receives counts from `search_cohort`, with summaries available through `get_cohort_overview`. Patient-level cohort rows require the admin role; patient-specific tools require physician/admin access. This prevents a summary-only user from reconstructing suppressed breakdowns by downloading the cohort's individual rows.
+
+The server compares a user's cohort memberships within the access window. A new cohort that adds or removes fewer than 11 patients relative to a recent released cohort is refused. Repeated calls also share a persistent per-user budget, including across new sessions. Each user can retain up to 20 distinct cohorts and 64 MB of compressed membership history per source/window, so the privacy check also has a bounded memory cost. Memberships contain keyed hashes rather than raw patient IDs. These controls limit disclosure through repeated queries; they are not differential privacy or a substitute for institutional data-access rules.
+
+Default limits are 100 returned rows per call, 500 per session, 500 per user per hour, and 100 calls per user per hour. Source and summary rows, including nested rows, count toward the limits; a summary without row lists counts as one row. A tool data payload over 1 MB is refused. Whole notes are preserved. A response that exceeds a hard cap is refused rather than partially returned; narrow the query or request fewer notes. Counts, limits and the window length are configurable in `.env.example`.
+
+Each call has one audit event with time, verified SQL user, credential type, tool, redacted arguments, returned row count, status, duration and analysis ID when available. Patient identifiers and free text are HMAC-hashed with a persistent private key. Notes, tokens, passwords and raw SQL are excluded. SQL statements carry the event ID as a query tag, and their statement IDs are attached to the event. Failed or refused calls are recorded too. A storage failure prevents the response from being released.
+
+Local audit and budget state lives in `data/governance/audit.sqlite`, excluded from Git. Keep this directory between restarts. To see calls, refusals, suppressed outputs and latency:
 
 ```sh
-MCP_TRANSPORT=streamable-http ./run_mcp.sh
+.venv/bin/python audit_report.py --hours 24
 ```
 
-The default endpoint is `http://127.0.0.1:8000/mcp`. Set `MCP_HOST` and `MCP_PORT` for the deployment environment. The institution's authenticated service or gateway must control access to this endpoint before it is exposed to other users. The server itself does not define researcher/admin permissions.
+## Hosted use
 
-For platform-provided Databricks credentials, leave `DATABRICKS_CONFIG_PROFILE` unset and omit any local `.env` profile value. The SDK can then use the credentials supplied by that environment. Local CLI profiles continue to work as before.
+Shared deployment supports Databricks Apps user authorization. The trusted Apps proxy supplies the delegated user token; SQL and vector-search calls use that token. The server verifies the identity with `current_user()` and never substitutes the app's service principal for a missing user token. Request headers that merely claim a username are ignored. The backend must be reachable only through the platform proxy; setting a header or an environment variable alone is not authentication. See [Databricks Apps user authorization](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/auth).
+
+Install `requirements-hosted.txt` in a Python 3.12+ runtime. Set the following as deployment configuration, keeping secrets in the platform's secret store:
+
+| Setting | Value |
+| --- | --- |
+| `MCP_AUTH_MODE` | `databricks-app` |
+| `MCP_TRANSPORT` | `streamable-http` |
+| `MCP_HOST` | `0.0.0.0` |
+| `DATABRICKS_WAREHOUSE_ID` | The warehouse accessible to the users |
+| `DATABRICKS_CATALOG`, `DATABRICKS_SCHEMA` | The approved source tables |
+| `MCP_STATE_DSN` | PostgreSQL connection string for persistent audit and budgets |
+| `MCP_USER_ROLES` | JSON mapping of verified SQL usernames to `researcher`, `physician` or `admin` |
+
+The platform supplies the workspace host, app name and port. Start with `python server.py`. Omit local profiles and local `.env` files from deployment. Hosted mode requires PostgreSQL so multiple processes and restarts share the audit history and budgets. Remote database connections verify TLS certificates; configure the provider's CA certificate through the PostgreSQL connection settings. Only the service and authorized audit operators should access this database.
+
+`researcher` permits ICD lookup and the three cohort tools. `physician` permits ICD lookup and the four patient tools. `admin` permits all eight. Unlisted users are denied. These tool permissions supplement Unity Catalog; they do not grant table access. Configure user authorization for SQL, plus the needed vector-search/model-serving scopes if vector mode is enabled. Hybrid retrieval reads source notes through the user's SQL access.
+
+A gateway configured with a shared service credential does not provide per-user SQL authorization. Confirm that the chosen client-to-service route preserves delegated user identity before accepting a shared deployment. Verify allowed and denied calls with two institutional users, table/row permissions, persistent database access and the corresponding platform audit records.
 
 Example arguments for `search_patient_notes`:
 
@@ -171,9 +203,11 @@ The output includes Hedges' g for age, a rank-biserial effect and bootstrap medi
 
 To compare groups with a common age/sex composition, add `"stratify_by": ["age_band", "gender"]`, or select either field. Ten-year age bands are used; top-coded ages have their own stratum. Only strata with at least two valid patients in each cohort contribute. The tool weights those strata by their pooled population and returns standardized means, differences, intervals, counts and exclusions. If comparing women with men, use age bands alone: sex strata would have no patients in common. Standardization describes an association within the supported strata and does not account for unmeasured confounders. Continuous outcomes use bootstrap intervals; binary outcomes use conservative binomial bounds that retain uncertainty when a stratum has no events. Degenerate bootstrap intervals are flagged. Intervals are pointwise across metrics, conditional on observed weights, and separate from the Holm-adjusted primary tests.
 
+The disclosure layer applies after calculation: standardized output is withheld if any contributing stratum, exclusion or binary-outcome cell exposes a count below the configured privacy threshold. The default release threshold is 11, even though the calculation itself can handle two observations.
+
 `reproducibility` includes the analysis plan, implementation fingerprint, package versions, selected-data fingerprint and `analysis_id`. Pass that ID as `expected_analysis_id` when repeating the same comparison. Changed inputs or analysis rules are rejected for review. The fingerprint describes the values consumed; it is not a database snapshot or an access-control mechanism.
 
-If cohorts share patients, the tool returns descriptive summaries without independent-group tests or standardized inference. Empty groups, too few observations and zero age variance are labeled. Shifted dates and top-coded ages still apply.
+If cohorts share patients, the tool returns descriptive summaries without independent-group tests or standardized inference, subject to the disclosure rules. Cohorts below the release threshold are suppressed. Zero age variance is labeled. Shifted dates and top-coded ages still apply.
 
 Example arguments for `get_evidence`:
 

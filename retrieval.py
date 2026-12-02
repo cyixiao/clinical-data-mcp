@@ -1,3 +1,4 @@
+from governance import InputError
 import hashlib
 import json
 import math
@@ -88,7 +89,7 @@ class MedicalModels:
         self.directory = Path(model_dir)
         manifest = json.loads((self.directory/"manifest.json").read_text())
         if any(manifest.get(name,{}).get("revision")!=sha for name,sha in MODEL_REVISIONS.items()):
-            raise ValueError("Retrieval model revisions differ from the evaluated versions. Run prepare_retrieval_models.py.")
+            raise InputError("Retrieval model revisions differ from the evaluated versions. Run prepare_retrieval_models.py.")
         self.models = {}
         self.tokenizers = {}
         for name in MODEL_REVISIONS:
@@ -146,7 +147,7 @@ class PatientIndex:
         self.documents = documents
         self.chunks = models.chunks(documents)
         if len(self.chunks)>20000:
-            raise ValueError("This scope exceeds 20,000 passages. Narrow the dates or admission before searching.")
+            raise InputError("This scope exceeds 20,000 passages. Narrow the dates or admission before searching.")
         self.lexical = BM25([c["text"] for c in self.chunks])
         self.embeddings = models.encode([["",c["text"]] for c in self.chunks])
         self.fingerprint = hashlib.sha256(json.dumps(
@@ -213,7 +214,7 @@ def patient_search(documents, query):
             _models = MedicalModels(directory)
         query_tokens = len(_models.tokenizers["MedCPT-Query-Encoder"](query)["input_ids"])
         if query_tokens>64:
-            raise ValueError("The question exceeds the medical encoder's 64-token limit. Ask one shorter question at a time.")
+            raise InputError("The question exceeds the medical encoder's 64-token limit. Ask one shorter question at a time.")
         if key not in _indices:
             _indices[key] = PatientIndex(documents,_models)
             while len(_indices)>4:

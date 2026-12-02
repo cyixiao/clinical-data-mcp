@@ -1,3 +1,4 @@
+from governance import InputError
 import hashlib
 import json
 import math
@@ -197,7 +198,7 @@ def add_analysis_details(groups, result, normalized_filters, stratify_by, expect
     plan_hash, data_hash = fingerprint(plan), fingerprint(normalized)
     analysis_id = fingerprint({"plan":plan_hash,"data":data_hash})
     if expected_analysis_id is not None and expected_analysis_id != analysis_id:
-        raise ValueError("Analysis inputs or plan changed. Review the updated comparison without expected_analysis_id before accepting it.")
+        raise InputError("Analysis inputs or plan changed. Review the updated comparison without expected_analysis_id before accepting it.")
     result["reproducibility"] = {"analysis_id":analysis_id, "plan_fingerprint":plan_hash,
                                   "selected_data_fingerprint":data_hash, "plan":plan}
     result["quality"] = {"matching_visits_not_used":[max(0,result[f"cohort_{label}_admission_count"]-len(g))

@@ -10,16 +10,16 @@ from pathlib import Path
 from typing import Any
 
 from databricks.sdk import WorkspaceClient
-from databricks.sdk.service.sql import StatementParameterListItem
+from databricks.sdk.service.sql import QueryTag, StatementParameterListItem
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
 from pydantic import StrictInt
 from scipy import stats
 from cohort_analysis import add_analysis_details
+from governance import CURRENT_CLIENT, CURRENT_EVENT, GovernedMCP, InputError
 
 load_dotenv(Path(__file__).with_name(".env"))
 
-mcp = FastMCP("Clinical Data MIMIC Tools", instructions=(
+mcp = GovernedMCP("Clinical Data MIMIC Tools", instructions=(
     "Ask for subject_id when a patient is not identified; an admission ID alone is not sufficient for the patient tools. "
     "For a broad or ambiguous disease name, look up candidate ICD titles and ask the user "
     "to confirm the disease scope before retrieving a cohort. Primary cancer, secondary cancer "
@@ -29,8 +29,9 @@ mcp = FastMCP("Clinical Data MIMIC Tools", instructions=(
     "When asked for original or whole notes, include the returned text verbatim in the visible answer. "
     "Limit empty-result statements to the searched sources and filters. "
     "For a comparison with several requested metrics, send those metrics together in one call. "
-    "When a tool fails, explain the failure before changing the search scope."
-), host=os.environ.get("MCP_HOST", "127.0.0.1"), port=int(os.environ.get("MCP_PORT", "8000")))
+    "When a tool fails, explain the failure before changing the search scope. "
+    "Preserve access notices and suppression markers. Do not reconstruct suppressed counts or bypass query budgets."
+), host=os.environ.get("MCP_HOST", "127.0.0.1"), port=int(os.environ.get("MCP_PORT", os.environ.get("DATABRICKS_APP_PORT", "8000"))))
 
 NOTES_SQL = """
     SELECT 'radiology' AS note_category, * FROM radiology WHERE subject_id = :subject_id
@@ -50,12 +51,17 @@ COHORT_GUIDANCE = (
 
 
 @lru_cache(maxsize=1)
-def workspace():
+def local_workspace():
     return WorkspaceClient(profile=os.environ.get("DATABRICKS_CONFIG_PROFILE"))
 
 
-def query(sql, values):
-    api = workspace().statement_execution
+def workspace():
+    return CURRENT_CLIENT.get() or local_workspace()
+
+
+def query(sql, values, client=None):
+    api = (client or workspace()).statement_execution
+    event = CURRENT_EVENT.get()
     parameters = [StatementParameterListItem(
         name=name, value=str(value),
         type="INT" if name in {"fetch_limit", "offset"} else
@@ -66,7 +72,11 @@ def query(sql, values):
         catalog=os.environ["DATABRICKS_CATALOG"],
         schema=os.environ["DATABRICKS_SCHEMA"],
         statement=sql, parameters=parameters, wait_timeout="30s",
+        **({"query_tags": [QueryTag(key="mcp_event_id", value=event["event_id"]),
+                           QueryTag(key="mcp_tool", value=event["tool"])]} if event else {}),
     )
+    if event and response.statement_id:
+        event["statement_ids"].append(response.statement_id)
     deadline = time.monotonic() + 300
     while response.status.state.value in {"PENDING", "RUNNING"}:
         if time.monotonic() >= deadline:
@@ -76,6 +86,8 @@ def query(sql, values):
         response = api.get_statement(response.statement_id)
     if response.status.state.value != "SUCCEEDED":
         error = response.status.error
+        if error and error.error_code in {"PERMISSION_DENIED", "UNAUTHENTICATED", "INSUFFICIENT_PERMISSIONS"}:
+            raise PermissionError("Databricks denied access for the current user.")
         raise RuntimeError(f"Databricks query failed: {error.message if error else response.status.state.value}")
     if response.manifest.truncated:
         raise RuntimeError("Databricks truncated the result. Use a smaller page or one admission.")
@@ -102,7 +114,7 @@ def query(sql, values):
 
 def check_integer(value, name, minimum=1, maximum=2**63 - 1):
     if type(value) is not int or not minimum <= value <= maximum:
-        raise ValueError(f"{name} must be an integer from {minimum} to {maximum}.")
+        raise InputError(f"{name} must be an integer from {minimum} to {maximum}.")
 
 
 @mcp.tool(description="Search a patient's radiology or discharge notes by keyword, date or verified admission. Optional max_chars limits total original note text per page. A first note exceeding that budget is returned whole and flagged. Continue with next_offset. When asked to show whole notes, include the returned text in the visible answer and state whether another page is available.")
@@ -131,17 +143,17 @@ def search_patient_notes(
     if note_type is not None:
         note_type = note_type.strip().lower()
         if note_type not in {"radiology", "discharge"}:
-            raise ValueError("note_type must be radiology or discharge.")
+            raise InputError("note_type must be radiology or discharge.")
         values["note_category"] = note_type
         filters.append("n.note_category = :note_category")
     for name, value in [("start_date", start_date), ("end_date", end_date)]:
         if value is not None:
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-                raise ValueError(f"{name} must use YYYY-MM-DD.")
+                raise InputError(f"{name} must use YYYY-MM-DD.")
             date.fromisoformat(value)
             values[name] = value
     if start_date and end_date and start_date > end_date:
-        raise ValueError("start_date must be on or before end_date.")
+        raise InputError("start_date must be on or before end_date.")
     if start_date:
         filters.append("CAST(n.charttime AS DATE) >= CAST(:start_date AS DATE)")
     if end_date:
@@ -149,7 +161,7 @@ def search_patient_notes(
     if keyword is not None:
         keyword = keyword.strip()
         if not keyword:
-            raise ValueError("keyword must contain text, or use null to omit it.")
+            raise InputError("keyword must contain text, or use null to omit it.")
         values["keyword"] = keyword
         filters.append("instr(lower(n.text), lower(:keyword)) > 0")
     where = " AND ".join(filters) or "TRUE"
@@ -296,12 +308,12 @@ def get_evidence(
     check_integer(offset, "offset", minimum=0, maximum=2**31 - 1)
     evidence_type = evidence_type.strip().lower()
     if evidence_type not in {"patient", "admissions", "diagnoses", "notes"}:
-        raise ValueError("evidence_type must be patient, admissions, diagnoses or notes.")
+        raise InputError("evidence_type must be patient, admissions, diagnoses or notes.")
     values = {"subject_id": subject_id, "fetch_limit": limit + 1, "offset": offset}
     if concept is not None:
         concept = concept.strip()
         if not concept or evidence_type not in {"notes", "diagnoses"}:
-            raise ValueError("concept requires text and evidence_type notes or diagnoses.")
+            raise InputError("concept requires text and evidence_type notes or diagnoses.")
         values["concept"] = concept
     admission_filter = ""
     if hadm_id is not None:
@@ -311,7 +323,7 @@ def get_evidence(
     if note_id is not None:
         note_id = note_id.strip()
         if evidence_type != "notes" or not note_id:
-            raise ValueError("note_id must contain text and can only be used with notes.")
+            raise InputError("note_id must contain text and can only be used with notes.")
         values["note_id"] = note_id
 
     if evidence_type == "patient":
@@ -371,7 +383,7 @@ def search_icd_codes(
     offset: StrictInt = 0,
 ) -> dict[str, Any]:
     if not isinstance(disease_name, str) or not disease_name.strip():
-        raise ValueError("disease_name must contain text.")
+        raise InputError("disease_name must contain text.")
     disease_name = " ".join(disease_name.split())
     check_integer(limit, "limit", maximum=100)
     check_integer(offset, "offset", minimum=0, maximum=2**31 - 1)
@@ -405,17 +417,17 @@ def cohort_query(diagnosis_keyword=None, icd_code=None, icd_version=None, gender
     for name, value in [("diagnosis_keyword", diagnosis_keyword), ("icd_code", icd_code),
                         ("gender", gender), ("start_date", start_date), ("end_date", end_date)]:
         if value is not None and not isinstance(value, str):
-            raise ValueError(f"{name} must be text.")
+            raise InputError(f"{name} must be text.")
     if diagnosis_keyword is not None:
         diagnosis_keyword = diagnosis_keyword.strip()
         if not diagnosis_keyword:
-            raise ValueError("diagnosis_keyword must contain text, or use null to omit it.")
+            raise InputError("diagnosis_keyword must contain text, or use null to omit it.")
         values["diagnosis_keyword"] = diagnosis_keyword
         diagnosis_filters.append("instr(lower(x.long_title), lower(:diagnosis_keyword)) > 0")
     if icd_code is not None:
         icd_code = icd_code.strip().upper().replace(".", "")
         if not re.fullmatch(r"[A-Z0-9]{1,7}", icd_code) or icd_version is None:
-            raise ValueError("icd_code must be an ICD code with icd_version set to 9 or 10.")
+            raise InputError("icd_code must be an ICD code with icd_version set to 9 or 10.")
         values["icd_code"] = icd_code
         diagnosis_filters.append("d.icd_code = :icd_code")
     if icd_version is not None:
@@ -432,7 +444,7 @@ def cohort_query(diagnosis_keyword=None, icd_code=None, icd_version=None, gender
     if gender is not None:
         gender = gender.strip().upper()
         if gender not in {"F", "M"}:
-            raise ValueError("gender must be F or M.")
+            raise InputError("gender must be F or M.")
         values["gender"] = gender
         filters.append("p.gender = :gender")
     age = "p.anchor_age + year(a.admittime) - p.anchor_year"
@@ -442,16 +454,16 @@ def cohort_query(diagnosis_keyword=None, icd_code=None, icd_version=None, gender
             values[name] = value
             filters.append(f"({age}) {operator} :{name}")
     if min_age is not None and max_age is not None and min_age > max_age:
-        raise ValueError("min_age must be on or below max_age.")
+        raise InputError("min_age must be on or below max_age.")
     for name, value, operator in [("start_date", start_date, ">="), ("end_date", end_date, "<=")]:
         if value is not None:
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-                raise ValueError(f"{name} must use YYYY-MM-DD.")
+                raise InputError(f"{name} must use YYYY-MM-DD.")
             date.fromisoformat(value)
             values[name] = value
             filters.append(f"CAST(a.admittime AS DATE) {operator} CAST(:{name} AS DATE)")
     if start_date and end_date and start_date > end_date:
-        raise ValueError("start_date must be on or before end_date.")
+        raise InputError("start_date must be on or before end_date.")
     where = " AND ".join(filters) or "TRUE"
     sql = f"""WITH cohort AS (
         SELECT a.subject_id, a.hadm_id, p.gender, p.anchor_age, p.anchor_year,
@@ -563,7 +575,7 @@ def comparison_rows(filters, diagnosis):
     allowed = {"diagnosis_keyword", "icd_code", "icd_version", "gender",
                "min_age", "max_age", "start_date", "end_date"}
     if not isinstance(filters, dict) or set(filters) - allowed:
-        raise ValueError("Cohort filters must use the same filter names as search_cohort.")
+        raise InputError("Cohort filters must use the same filter names as search_cohort.")
     sql, values = cohort_query(**filters)
     indicator = "NULL"
     if diagnosis is not None:
@@ -582,7 +594,7 @@ def comparison_rows(filters, diagnosis):
         SELECT * FROM ranked WHERE rn = 1 ORDER BY subject_id LIMIT 10001
     """, values)
     if len(rows) > 10000:
-        raise ValueError("A cohort exceeds 10,000 patients. Use narrower filters for this comparison.")
+        raise InputError("A cohort exceeds 10,000 patients. Use narrower filters for this comparison.")
     return rows
 
 
@@ -610,25 +622,25 @@ def compare_cohorts(
             or any(not isinstance(x, str) for x in stratify_by)
             or len(set(stratify_by)) != len(stratify_by)
             or set(stratify_by) - {"age_band", "gender"}):
-        raise ValueError("stratify_by may contain age_band and gender, once each.")
+        raise InputError("stratify_by may contain age_band and gender, once each.")
     if expected_analysis_id is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_analysis_id):
-        raise ValueError("expected_analysis_id must be a prior 64-character analysis ID.")
+        raise InputError("expected_analysis_id must be a prior 64-character analysis ID.")
     metrics = ["age", "length_of_stay"] if metrics is None else metrics
     if not metrics or len(set(metrics)) != len(metrics) or set(metrics) - {"age", "length_of_stay", "diagnosis_prevalence"}:
-        raise ValueError("Choose distinct metrics from age, length_of_stay and diagnosis_prevalence.")
+        raise InputError("Choose distinct metrics from age, length_of_stay and diagnosis_prevalence.")
     if "diagnosis_prevalence" in metrics:
         if not isinstance(diagnosis, dict) or set(diagnosis) - {"diagnosis_keyword", "icd_code", "icd_version"}:
-            raise ValueError("diagnosis must contain diagnosis_keyword or icd_code with icd_version.")
+            raise InputError("diagnosis must contain diagnosis_keyword or icd_code with icd_version.")
         if not (diagnosis.get("diagnosis_keyword") or diagnosis.get("icd_code")):
-            raise ValueError("Specify the diagnosis whose prevalence should be compared.")
+            raise InputError("Specify the diagnosis whose prevalence should be compared.")
         cohort_query(**diagnosis)
     elif diagnosis is not None:
-        raise ValueError("diagnosis is only used with diagnosis_prevalence.")
+        raise InputError("diagnosis is only used with diagnosis_prevalence.")
     for filters in (cohort_a, cohort_b):
         allowed = {"diagnosis_keyword", "icd_code", "icd_version", "gender",
                    "min_age", "max_age", "start_date", "end_date"}
         if not isinstance(filters, dict) or set(filters) - allowed:
-            raise ValueError("Use search_cohort filter names in cohort_a and cohort_b.")
+            raise InputError("Use search_cohort filter names in cohort_a and cohort_b.")
         cohort_query(**filters)
     groups = [comparison_rows(filters, diagnosis) for filters in (cohort_a, cohort_b)]
     overlap = len({r["subject_id"] for r in groups[0]} & {r["subject_id"] for r in groups[1]})
@@ -713,15 +725,15 @@ def search_notes_semantic(
     check_integer(top_k, "top_k", maximum=100)
     check_integer(offset, "offset", minimum=0, maximum=9999)
     if not query.strip():
-        raise ValueError("query must contain text.")
+        raise InputError("query must contain text.")
     if len(query)>2000:
-        raise ValueError("Keep the search question within 2,000 characters.")
+        raise InputError("Keep the search question within 2,000 characters.")
     if method not in {"auto", "hybrid", "vector"}:
-        raise ValueError("method must be auto, hybrid or vector.")
+        raise InputError("method must be auto, hybrid or vector.")
     if max_chars is not None:
         check_integer(max_chars,"max_chars")
     if expected_search_id is not None and not re.fullmatch(r"[0-9a-f]{64}",expected_search_id):
-        raise ValueError("expected_search_id must be a prior 64-character search ID.")
+        raise InputError("expected_search_id must be a prior 64-character search ID.")
     filters = {"subject_id": subject_id}
     if hadm_id is not None:
         check_integer(hadm_id, "hadm_id")
@@ -729,14 +741,14 @@ def search_notes_semantic(
     if note_type is not None:
         note_type = note_type.strip().lower()
         if note_type not in {"radiology", "discharge"}:
-            raise ValueError("note_type must be radiology or discharge.")
+            raise InputError("note_type must be radiology or discharge.")
         filters["note_category"] = note_type
     if method == "auto":
         method = "hybrid" if os.environ.get("MCP_RETRIEVAL_MODEL_DIR") else "vector"
     if method == "hybrid":
         return hybrid_notes(subject_id,query.strip(),filters,top_k,offset,max_chars,expected_search_id)
     if expected_search_id is not None or max_chars is not None:
-        raise ValueError("expected_search_id and max_chars are supported by hybrid search. Select method=hybrid.")
+        raise InputError("expected_search_id and max_chars are supported by hybrid search. Select method=hybrid.")
     index_name = os.environ.get("DATABRICKS_VECTOR_INDEX")
     if not index_name:
         raise RuntimeError("Set DATABRICKS_VECTOR_INDEX and run build_note_index.py before semantic search.")
@@ -799,7 +811,7 @@ def hybrid_notes(subject_id, question, filters, top_k, offset, max_chars, expect
         WHERE {where} ORDER BY n.note_category, n.note_id LIMIT 5001
     """,filters)
     if len(rows)>5000 or sum(len(r.get("text") or "") for r in rows)>10_000_000:
-        raise ValueError("This patient scope exceeds the local search budget. Choose one admission or note type.")
+        raise InputError("This patient scope exceeds the local search budget. Choose one admission or note type.")
     if any(any(row.get(k)!=v for k,v in filters.items()) for row in rows):
         raise RuntimeError("The source returned notes outside the requested patient scope.")
     if len({(r['note_category'],r['note_id']) for r in rows})!=len(rows):
@@ -808,7 +820,7 @@ def hybrid_notes(subject_id, question, filters, top_k, offset, max_chars, expect
         "models":MODEL_REVISIONS,"search_config":SEARCH_CONFIG},
         sort_keys=True,separators=(",",":"),default=str).encode()).hexdigest()
     if expected_search_id is not None and scope_hash!=expected_search_id:
-        raise ValueError("The source or search changed. Start at offset 0 without expected_search_id.")
+        raise InputError("The source or search changed. Start at offset 0 without expected_search_id.")
     matches,metadata = patient_search(rows,question) if rows else ([],{"method":"hybrid","source_notes":0,"source_chunks":0})
     notes=[];characters=0
     for match in matches[offset:offset+top_k]:
@@ -827,6 +839,23 @@ def hybrid_notes(subject_id, question, filters, top_k, offset, max_chars, expect
             "max_chars_exceeded":max_chars is not None and characters>max_chars,
             "search_scope":"All notes in the requested patient scope feed retrieval; the candidate passage budget limits ranking. Original text is returned whole.",
             "interpretation":"These are ranked candidate passages, including possible negative or uncertain findings. Inspect the original wording before making a claim."}
+
+
+mcp.configure(local_workspace, query, lambda name, arguments: cohort_populations(name, arguments))
+
+
+def cohort_populations(name, arguments):
+    fields = {"diagnosis_keyword", "icd_code", "icd_version", "gender", "min_age", "max_age", "start_date", "end_date"}
+    filters = [arguments["cohort_a"], arguments["cohort_b"]] if name == "compare_cohorts" else [
+        {key: value for key, value in arguments.items() if key in fields}]
+    populations = []
+    for selected in filters:
+        sql, values = cohort_query(**selected)
+        rows = query(sql + " SELECT DISTINCT subject_id FROM cohort ORDER BY subject_id LIMIT 500001", values)
+        if len(rows) > 500000:
+            raise InputError("The privacy check supports up to 500,000 patients. Narrow the cohort.")
+        populations.append({row["subject_id"] for row in rows})
+    return populations
 
 
 if __name__ == "__main__":
