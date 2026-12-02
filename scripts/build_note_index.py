@@ -13,7 +13,7 @@ from databricks.sdk.service.vectorsearch import (
     VectorIndexType,
 )
 
-from server import check_integer, query, workspace
+from clinical_data_mcp.server import check_integer, query, workspace
 
 
 def identifier(name):

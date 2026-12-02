@@ -14,10 +14,10 @@ from databricks.sdk.service.sql import QueryTag, StatementParameterListItem
 from dotenv import load_dotenv
 from pydantic import StrictInt
 from scipy import stats
-from cohort_analysis import add_analysis_details
-from governance import CURRENT_CLIENT, CURRENT_EVENT, GovernedMCP, InputError
+from .cohort_analysis import add_analysis_details
+from .governance import CURRENT_CLIENT, CURRENT_EVENT, GovernedMCP, InputError
 
-load_dotenv(Path(__file__).with_name(".env"))
+load_dotenv(Path.cwd() / ".env")
 
 mcp = GovernedMCP("Clinical Data MIMIC Tools", instructions=(
     "Ask for subject_id when a patient is not identified; an admission ID alone is not sufficient for the patient tools. "
@@ -751,7 +751,7 @@ def search_notes_semantic(
         raise InputError("expected_search_id and max_chars are supported by hybrid search. Select method=hybrid.")
     index_name = os.environ.get("DATABRICKS_VECTOR_INDEX")
     if not index_name:
-        raise RuntimeError("Set DATABRICKS_VECTOR_INDEX and run build_note_index.py before semantic search.")
+        raise RuntimeError("Set DATABRICKS_VECTOR_INDEX and run scripts/build_note_index.py before semantic search.")
     api = workspace().vector_search_indexes
     columns = ["note_id", "subject_id", "hadm_id", "note_category", "chunk_text", "text_sha256"]
     response = api.query_index(index_name, columns, query_text=query.strip(),
@@ -797,7 +797,7 @@ def search_notes_semantic(
 
 
 def hybrid_notes(subject_id, question, filters, top_k, offset, max_chars, expected_search_id):
-    from retrieval import patient_search, MODEL_REVISIONS, SEARCH_CONFIG
+    from .retrieval import patient_search, MODEL_REVISIONS, SEARCH_CONFIG
     conditions = []
     if "hadm_id" in filters:
         conditions.append("n.hadm_id = :hadm_id AND a.subject_id = n.subject_id")

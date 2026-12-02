@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from huggingface_hub import snapshot_download
-from retrieval import MODEL_REVISIONS
+from clinical_data_mcp.retrieval import MODEL_REVISIONS
 
 
 def prepare(directory):

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clinical-data-mcp"
+version = "0.1.0"
+description = "MCP tools for patient information retrieval and cohort analysis"
+readme = "README.md"
+requires-python = ">=3.12"
+dynamic = ["dependencies"]
+
+[project.scripts]
+clinical-data-mcp = "clinical_data_mcp.__main__:main"
+
+[project.urls]
+Repository = "https://github.com/cyixiao/clinical-data-mcp"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}

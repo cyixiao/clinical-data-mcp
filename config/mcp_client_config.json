@@ -3,7 +3,7 @@
     "physician-mimic": {
       "command": "sh",
       "args": [
-        "./run_mcp.sh"
+        "./scripts/run_mcp.sh"
       ]
     }
   }

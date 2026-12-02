@@ -1,4 +1,4 @@
-from governance import InputError
+from .governance import InputError
 import hashlib
 import json
 import math

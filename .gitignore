@@ -17,3 +17,7 @@ data/
 *.db-wal
 *.db-shm
 *.jsonl
+tests/
+*.egg-info/
+build/
+dist/

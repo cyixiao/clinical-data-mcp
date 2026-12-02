@@ -20,7 +20,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 from pydantic import ValidationError
 
-from disclosure import COHORT_TOOLS, hidden, protect, row_count
+from .disclosure import COHORT_TOOLS, hidden, protect, row_count
 
 
 CURRENT_CLIENT = ContextVar("current_workspace", default=None)
@@ -77,7 +77,7 @@ class State:
         self.dsn = os.environ.get("MCP_STATE_DSN")
         if os.environ.get("MCP_AUTH_MODE", "local") == "databricks-app" and not self.dsn:
             raise PolicyError("Hosted mode requires a persistent PostgreSQL state database.")
-        self.path = Path(os.environ.get("MCP_STATE_DIR", str(Path(__file__).parent / "data" / "governance")))
+        self.path = Path(os.environ.get("MCP_STATE_DIR", "data/governance"))
         if not self.dsn:
             self.path.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.chmod(self.path, 0o700)

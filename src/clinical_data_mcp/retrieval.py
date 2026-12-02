@@ -1,4 +1,4 @@
-from governance import InputError
+from .governance import InputError
 import hashlib
 import json
 import math
@@ -89,7 +89,7 @@ class MedicalModels:
         self.directory = Path(model_dir)
         manifest = json.loads((self.directory/"manifest.json").read_text())
         if any(manifest.get(name,{}).get("revision")!=sha for name,sha in MODEL_REVISIONS.items()):
-            raise InputError("Retrieval model revisions differ from the evaluated versions. Run prepare_retrieval_models.py.")
+            raise InputError("Retrieval model revisions differ from the evaluated versions. Run scripts/prepare_retrieval_models.py.")
         self.models = {}
         self.tokenizers = {}
         for name in MODEL_REVISIONS:
@@ -207,7 +207,7 @@ def patient_search(documents, query):
     global _models
     directory = os.environ.get("MCP_RETRIEVAL_MODEL_DIR")
     if not directory:
-        raise RuntimeError("Set MCP_RETRIEVAL_MODEL_DIR after running prepare_retrieval_models.py for hybrid search.")
+        raise RuntimeError("Set MCP_RETRIEVAL_MODEL_DIR after running scripts/prepare_retrieval_models.py for hybrid search.")
     key = hashlib.sha256(json.dumps(documents,sort_keys=True,separators=(",", ":"),default=str).encode()).hexdigest()
     with _lock:
         if _models is None:

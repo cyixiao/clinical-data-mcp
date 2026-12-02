@@ -8,7 +8,7 @@ from collections import Counter
 from dotenv import load_dotenv
 from pathlib import Path
 
-from governance import State
+from clinical_data_mcp.governance import State
 
 
 def report(hours=24):
@@ -29,7 +29,7 @@ def report(hours=24):
 
 
 if __name__ == "__main__":
-    load_dotenv(Path(__file__).with_name(".env"))
+    load_dotenv(Path.cwd() / ".env")
     parser = argparse.ArgumentParser()
     parser.add_argument("--hours", type=float, default=24)
     args = parser.parse_args()
