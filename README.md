@@ -56,6 +56,8 @@ The server waits for MCP requests. To connect a client, use `config/mcp_client_c
 
 Local use is through stdio. Each person signs in with their own Databricks CLI profile. The server checks the SQL user identity and applies that user's table permissions. Local mode cannot serve tools over HTTP with the owner's credentials. For a shared service, see [deployment and access controls](docs/deployment.md).
 
+For governed access, register the external server as a Unity Catalog MCP Service and connect the client to the Databricks gateway endpoint. Separate Researcher and Admin services control which tools each role can call. Databricks records the gateway caller; the server checks its configured database identity and maintains the query audit. Databricks Apps with delegated user authorization is also supported as a separate deployment option.
+
 ## More details
 
 - [Tool arguments and examples](docs/tools.md)

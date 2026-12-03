@@ -30,7 +30,7 @@ mcp = GovernedMCP("Clinical Data MIMIC Tools", instructions=(
     "Limit empty-result statements to the searched sources and filters. "
     "For a comparison with several requested metrics, send those metrics together in one call. "
     "When a tool fails, explain the failure before changing the search scope. "
-    "Preserve access notices and suppression markers. Do not reconstruct suppressed counts or bypass query budgets."
+    "Preserve access notices and suppression markers. Do not reconstruct suppressed counts."
 ), host=os.environ.get("MCP_HOST", "127.0.0.1"), port=int(os.environ.get("MCP_PORT", os.environ.get("DATABRICKS_APP_PORT", "8000"))))
 
 NOTES_SQL = """

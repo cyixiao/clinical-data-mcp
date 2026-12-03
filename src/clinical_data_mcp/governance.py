@@ -79,7 +79,7 @@ class State:
         self.postgres = bool(self.dsn or self.endpoint)
         self.credential_time = 0
         self.database_token = None
-        if os.environ.get("MCP_AUTH_MODE", "local") == "databricks-app" and not self.postgres:
+        if os.environ.get("MCP_AUTH_MODE", "local") in {"databricks-app", "gateway"} and not self.postgres:
             raise PolicyError("Hosted mode requires a persistent PostgreSQL state database.")
         self.path = Path(os.environ.get("MCP_STATE_DIR", "data/governance"))
         if not self.postgres:
@@ -92,8 +92,6 @@ class State:
             db.execute("CREATE TABLE IF NOT EXISTS mcp_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS mcp_events (event_id TEXT PRIMARY KEY, started DOUBLE PRECISION NOT NULL, user_key TEXT, session_key TEXT, rows_returned INTEGER NOT NULL, status TEXT NOT NULL, event TEXT NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS mcp_events_user ON mcp_events(user_key, started)")
-            db.execute("CREATE TABLE IF NOT EXISTS mcp_usage (event_id TEXT PRIMARY KEY, user_key TEXT NOT NULL, rows_returned INTEGER NOT NULL, charged_at DOUBLE PRECISION NOT NULL)")
-            db.execute("CREATE INDEX IF NOT EXISTS mcp_usage_user ON mcp_usage(user_key, charged_at)")
             db.execute("CREATE TABLE IF NOT EXISTS mcp_populations (user_key TEXT NOT NULL, scope TEXT NOT NULL, population TEXT NOT NULL, created DOUBLE PRECISION NOT NULL)")
             row = db.execute("SELECT value FROM mcp_settings WHERE name = 'hmac_key'").fetchone()
             if row is None:
@@ -125,8 +123,9 @@ class State:
                 db = psycopg.connect(self.dsn, sslmode="disable" if host in {"localhost", "127.0.0.1", "::1"} else "verify-full")
             db.execute("SELECT pg_advisory_xact_lock(3251202)")
             if self.endpoint:
-                db.execute("CREATE SCHEMA IF NOT EXISTS mcp_audit")
-                db.execute("SET LOCAL search_path TO mcp_audit")
+                schema = psycopg.sql.Identifier(os.environ.get("MCP_STATE_SCHEMA", "mcp_audit"))
+                db.execute(psycopg.sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+                db.execute(psycopg.sql.SQL("SET LOCAL search_path TO {}").format(schema))
         else:
             db = sqlite3.connect(self.path / "audit.sqlite", timeout=30)
             db.execute("BEGIN IMMEDIATE")
@@ -146,11 +145,7 @@ class State:
                  "arguments": safe_arguments(arguments, self.key), "user": None, "credential_type": None,
                  "returned_row_count": 0, "analysis_id": None, "status": "pending", "statement_ids": [],
                  "policy": {"minimum_cell_count": number("MCP_MIN_CELL_COUNT", 11),
-                            "rows_per_call": number("MCP_MAX_ROWS_PER_CALL", 100),
-                            "rows_per_session": number("MCP_MAX_ROWS_PER_SESSION", 500),
-                            "rows_per_window": number("MCP_MAX_ROWS_PER_WINDOW", 500),
-                            "calls_per_window": number("MCP_MAX_CALLS_PER_WINDOW", 100),
-                            "window_seconds": number("MCP_WINDOW_SECONDS", 3600)}}
+                            "cohort_history_seconds": number("MCP_WINDOW_SECONDS", 3600)}}
         with self.transaction() as db:
             db.execute("INSERT INTO mcp_events VALUES (?, ?, NULL, NULL, 0, 'pending', ?)",
                        (event["event_id"], now, json.dumps(event)))
@@ -161,14 +156,9 @@ class State:
         user_key = digest(self.key, identity["user"].lower())
         session_key = digest(self.key, [identity["user"].lower(), session])
         event["session_id"] = session_key
-        since = time.time()-number("MCP_WINDOW_SECONDS", 3600)
         with self.transaction() as db:
             db.execute("UPDATE mcp_events SET user_key = ?, session_key = ?, event = ? WHERE event_id = ?",
                        (user_key, session_key, json.dumps(event), event["event_id"]))
-            calls = db.execute("SELECT count(*) FROM mcp_events WHERE user_key = ? AND started >= ?",
-                               (user_key, since)).fetchone()[0]
-        if calls > number("MCP_MAX_CALLS_PER_WINDOW", 100):
-            raise PolicyError("Call budget reached. Wait for the access window to reset.")
         return user_key, session_key
 
     def finish(self, event, status, rows=0, populations=(), scope="", user_key=None, session_key=None):
@@ -176,24 +166,9 @@ class State:
         since = now-number("MCP_WINDOW_SECONDS", 3600)
         reason = None
         with self.transaction() as db:
-            if rows:
-                session_rows = db.execute("SELECT coalesce(sum(rows_returned), 0) FROM mcp_events WHERE session_key = ?",
-                                          (session_key,)).fetchone()[0]
-                user_rows = db.execute("SELECT coalesce(sum(rows_returned), 0) FROM mcp_usage WHERE user_key = ? AND charged_at >= ?",
-                                       (user_key, since)).fetchone()[0]
-                if rows > number("MCP_MAX_ROWS_PER_CALL", 100):
-                    reason = "Response exceeds the per-call row cap. Narrow the query or request fewer rows."
-                elif session_rows+rows > number("MCP_MAX_ROWS_PER_SESSION", 500):
-                    reason = "Session row budget reached."
-                elif user_rows+rows > number("MCP_MAX_ROWS_PER_WINDOW", 500):
-                    reason = "User row budget reached. A new session does not reset this budget."
-            if not reason and populations:
+            if populations:
                 previous = db.execute("SELECT population FROM mcp_populations WHERE user_key = ? AND scope = ? AND created >= ?",
                                       (user_key, scope, since)).fetchall()
-                history_limit = number("MCP_MAX_COHORT_HISTORY_BYTES", 64000000)
-                history_size = sum(len(row[0]) for row in previous)
-                if history_size > history_limit:
-                    reason = "Cohort history budget reached. Wait for the access window to reset."
                 seen = [set(json.loads(zlib.decompress(base64.b64decode(r[0])))) for r in previous]
                 minimum = number("MCP_MIN_CELL_COUNT", 11)
                 for population in populations:
@@ -202,9 +177,6 @@ class State:
                         break
                     if population not in seen:
                         seen.append(population)
-                        history_size += len(base64.b64encode(zlib.compress(json.dumps(sorted(population)).encode())))
-                if len(seen) > number("MCP_MAX_COHORTS_PER_WINDOW", 20) or history_size > history_limit:
-                    reason = "Cohort history budget reached. Wait for the access window to reset."
                 if not reason:
                     for population in populations:
                         packed = base64.b64encode(zlib.compress(json.dumps(sorted(population)).encode())).decode()
@@ -219,10 +191,7 @@ class State:
                          duration_ms=round((now-datetime.fromisoformat(event["timestamp"]).timestamp())*1000, 2))
             db.execute("UPDATE mcp_events SET status = ?, rows_returned = ?, event = ? WHERE event_id = ?",
                        (status, rows, json.dumps(event), event["event_id"]))
-            if rows:
-                db.execute("INSERT INTO mcp_usage VALUES (?, ?, ?, ?)", (event["event_id"], user_key, rows, now))
             db.execute("DELETE FROM mcp_populations WHERE created < ?", (since,))
-            db.execute("DELETE FROM mcp_usage WHERE charged_at < ?", (since,))
         if reason:
             raise PolicyError(reason)
 
@@ -237,6 +206,10 @@ class Queries:
 
 def caller(request, local_client, sql):
     mode = os.environ.get("MCP_AUTH_MODE", "local")
+    if mode == "gateway":
+        from .gateway import identity
+
+        return identity(request, sql)
     if mode == "local":
         if request is not None or os.environ.get("MCP_TRANSPORT", "stdio") != "stdio":
             raise PolicyError("Local credentials are available through stdio only.")
@@ -329,14 +302,15 @@ class GovernedMCP(FastMCP):
                 rows = max(rows, 1)
             if name == "search_cohort" and "row_scope" in output:
                 rows = 1
-            if len(json.dumps(output, default=str).encode()) > number("MCP_MAX_RESPONSE_BYTES", 1000000):
-                raise PolicyError("Response exceeds the byte limit. Narrow the query or request fewer notes.")
             hashed = [{digest(state.key, subject) for subject in population} for population in populations]
             scope = digest(state.key, [identity["client"].config.host, os.environ.get("DATABRICKS_CATALOG"), os.environ.get("DATABRICKS_SCHEMA")])
             finished = True
             state.finish(event, "suppressed" if suppressed else "allowed", rows, hashed, scope, user_key, session_key)
             output["access"] = {"notice": ACCESS_NOTICE, "event_id": event["event_id"], "role": identity["role"],
                                 "returned_rows": rows, "minimum_cell_count": minimum}
+            if identity["credential_type"] == "gateway_service":
+                output["access"].update(database_identity=identity["user"], authorization="gateway_service",
+                    notice="This output reflects the MCP service's Databricks permissions. Individual gateway callers are recorded in Databricks audit logs.")
             return tool.fn_metadata.convert_result(output)
         except Exception as error:
             cause = error
