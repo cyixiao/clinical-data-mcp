@@ -75,10 +75,14 @@ def safe_arguments(arguments, key):
 class State:
     def __init__(self):
         self.dsn = os.environ.get("MCP_STATE_DSN")
-        if os.environ.get("MCP_AUTH_MODE", "local") == "databricks-app" and not self.dsn:
+        self.endpoint = os.environ.get("MCP_LAKEBASE_ENDPOINT")
+        self.postgres = bool(self.dsn or self.endpoint)
+        self.credential_time = 0
+        self.database_token = None
+        if os.environ.get("MCP_AUTH_MODE", "local") == "databricks-app" and not self.postgres:
             raise PolicyError("Hosted mode requires a persistent PostgreSQL state database.")
         self.path = Path(os.environ.get("MCP_STATE_DIR", "data/governance"))
-        if not self.dsn:
+        if not self.postgres:
             self.path.mkdir(parents=True, exist_ok=True, mode=0o700)
             os.chmod(self.path, 0o700)
             fd = os.open(self.path / "audit.sqlite", os.O_CREAT | os.O_RDWR, 0o600)
@@ -101,17 +105,33 @@ class State:
 
     @contextmanager
     def transaction(self):
-        if self.dsn:
+        if self.postgres:
             import psycopg
             from psycopg.conninfo import conninfo_to_dict
-            host = conninfo_to_dict(self.dsn).get("host", "")
-            db = psycopg.connect(self.dsn, sslmode="disable" if host in {"localhost", "127.0.0.1", "::1"} else "verify-full")
+            if self.endpoint:
+                import certifi
+
+                if self.database_token is None or time.monotonic() - self.credential_time > 2700:
+                    credential = WorkspaceClient().postgres.generate_database_credential(endpoint=self.endpoint)
+                    self.database_token = credential.token
+                    self.credential_time = time.monotonic()
+                db = psycopg.connect(host=os.environ["PGHOST"], port=os.environ.get("PGPORT", "5432"),
+                                     dbname=os.environ["PGDATABASE"], user=os.environ["PGUSER"],
+                                     password=self.database_token, sslmode="verify-full",
+                                     sslrootcert=os.environ.get("PGSSLROOTCERT", certifi.where()),
+                                     connect_timeout=30)
+            else:
+                host = conninfo_to_dict(self.dsn).get("host", "")
+                db = psycopg.connect(self.dsn, sslmode="disable" if host in {"localhost", "127.0.0.1", "::1"} else "verify-full")
             db.execute("SELECT pg_advisory_xact_lock(3251202)")
+            if self.endpoint:
+                db.execute("CREATE SCHEMA IF NOT EXISTS mcp_audit")
+                db.execute("SET LOCAL search_path TO mcp_audit")
         else:
             db = sqlite3.connect(self.path / "audit.sqlite", timeout=30)
             db.execute("BEGIN IMMEDIATE")
         try:
-            yield Queries(db, bool(self.dsn))
+            yield Queries(db, self.postgres)
             db.commit()
         except BaseException:
             db.rollback()
@@ -231,6 +251,8 @@ def caller(request, local_client, sql):
     if not token:
         raise PolicyError("The platform did not supply a delegated user token.")
     host = os.environ.get("DATABRICKS_HOST", "")
+    if host and "://" not in host:
+        host = "https://" + host
     if not host.startswith("https://"):
         raise PolicyError("An HTTPS Databricks workspace host is required.")
 

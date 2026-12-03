@@ -35,10 +35,12 @@ Install `requirements/hosted.txt` in a Python 3.12+ runtime. Set the following a
 | `MCP_HOST` | `0.0.0.0` |
 | `DATABRICKS_WAREHOUSE_ID` | The warehouse accessible to the users |
 | `DATABRICKS_CATALOG`, `DATABRICKS_SCHEMA` | The approved source tables |
-| `MCP_STATE_DSN` | PostgreSQL connection string for persistent audit and budgets |
+| `MCP_STATE_DSN` or `MCP_LAKEBASE_ENDPOINT` | PostgreSQL connection string, or the Lakebase endpoint resource name |
 | `MCP_USER_ROLES` | JSON mapping of verified SQL usernames to `researcher`, `physician` or `admin` |
 
 The platform supplies the workspace host, app name and port. Install the project with `python -m pip install -e .`, then start with `python -m clinical_data_mcp` from the repository root. Omit local profiles and local `.env` files from deployment. Hosted mode requires PostgreSQL so multiple processes and restarts share the audit history and budgets. Remote database connections verify TLS certificates; configure the provider's CA certificate through the PostgreSQL connection settings. Only the service and authorized audit operators should access this database.
+
+For Lakebase Autoscaling, add the database as an app resource with **Can connect and create**. Set `MCP_LAKEBASE_ENDPOINT` to `projects/<project>/branches/<branch>/endpoints/<endpoint>` and leave `MCP_STATE_DSN` empty. Apps supplies `PGHOST`, `PGPORT`, `PGDATABASE` and `PGUSER`. The server obtains and refreshes a database token with its app identity and keeps audit state in the `mcp_audit` schema. Patient queries still use the caller's delegated identity.
 
 `researcher` permits ICD lookup and the three cohort tools. `physician` permits ICD lookup and the four patient tools. `admin` permits all eight. Unlisted users are denied. These tool permissions supplement Unity Catalog; they do not grant table access. Configure user authorization for SQL, plus the needed vector-search/model-serving scopes if vector mode is enabled. Hybrid retrieval reads source notes through the user's SQL access.
 
