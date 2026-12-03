@@ -22,7 +22,7 @@ src/clinical_data_mcp/   MCP server, analysis, retrieval and access controls
 scripts/                Startup, indexing, model setup and audit commands
 config/                 Environment and MCP client examples
 requirements/           Optional retrieval and hosted dependencies
-docs/                   Tool examples and deployment instructions
+docs/                   Tool arguments and examples
 ```
 
 `requirements.txt` pins the core dependencies. `pyproject.toml` defines the Python package.
@@ -54,11 +54,10 @@ Start the server:
 
 The server waits for MCP requests. To connect a client, use `config/mcp_client_config.json` with this folder as the client's server working directory. Its paths are relative to this folder.
 
-Local use is through stdio. Each person signs in with their own Databricks CLI profile. The server checks the SQL user identity and applies that user's table permissions. Local mode cannot serve tools over HTTP with the owner's credentials. For a shared service, see [deployment and access controls](docs/deployment.md).
+Local use is through stdio. Each person signs in with their own Databricks CLI profile. The server checks the SQL user identity and applies that user's table permissions. Local mode cannot serve tools over HTTP with the owner's credentials.
 
 For governed access, register the external server as a Unity Catalog MCP Service and connect the client to the Databricks gateway endpoint. Separate Researcher and Admin services control which tools each role can call. Each user authorizes their own Databricks account. The server queries with that user's OAuth token and records the verified SQL identity. Small-cohort protection, configurable return-row limits and persistent audit apply to each call. Databricks Apps with delegated user authorization is also supported as a separate deployment option.
 
 ## More details
 
 - [Tool arguments and examples](docs/tools.md)
-- [Deployment, permissions, privacy and audit](docs/deployment.md)
