@@ -1,6 +1,6 @@
 # Deployment and access controls
 
-Commands below run from the repository root after [installation](../README.md#how-to-use).
+Commands below run from the repository root after [installation](https://github.com/cyixiao/clinical-data-mcp/blob/main/README.md#how-to-use).
 
 ## Access, privacy and audit
 
@@ -23,7 +23,7 @@ Local audit and cohort history live in `data/governance/audit.sqlite`, excluded 
 .venv/bin/python scripts/audit_report.py --hours 24
 ```
 
-To include calls refused before they reach the server, set `MCP_AUDIT_SERVICES` to the comma-separated full names of the project MCP services and run the report with `--gateway`. The reporting identity needs read access to `system.access.audit`. Successful gateway calls are not counted twice. The report shows the actual gateway caller, status and time for upstream refusals. Their original arguments are not provided by the platform audit feed. Platform logs can arrive later than backend logs; the report includes the latest received event time.
+To include calls refused before they reach the server, set `MCP_AUDIT_SERVICES` to the comma-separated full names of the project MCP services and run the report with `--gateway`. The report process needs access to the project audit storage; its Databricks identity also needs SQL warehouse access and permission to read `system.access.audit`, including its parent catalog/schema. These are reporting permissions, not default grants to tool users or the audit writer. If they are unavailable, have an authorized audit operator run the report. Successful gateway calls are not counted twice. The report shows the actual gateway caller, status and time for upstream refusals. Their original arguments are not provided by the platform audit feed. Platform logs can arrive later than backend logs; the report includes the latest received event time.
 
 ## Gateway and MCP Service
 
@@ -34,6 +34,27 @@ MCP client → Databricks gateway → Unity Catalog MCP Service → external MCP
 ### Server
 
 Host the Python server behind a stable HTTPS endpoint ending in `/mcp`. Install `requirements/hosted.txt` and the retrieval dependencies/models for hybrid search. Set `MCP_AUTH_MODE=gateway`, `MCP_TRANSPORT=streamable-http`, and the source warehouse, catalog and schema. Configure persistent PostgreSQL audit storage with `MCP_STATE_DSN`, or Lakebase with `MCP_LAKEBASE_ENDPOINT` and the `PG*` settings described below. `MCP_STATE_SCHEMA` selects the Lakebase audit schema.
+
+For a TLS proxy on the same host, set `MCP_HOST=127.0.0.1` and `MCP_PORT=8000`, and forward `/mcp` to that address. In a container, set `MCP_HOST=0.0.0.0` and match `MCP_PORT` to the internal service port. Keep that port on the controlled network behind the authenticated HTTPS endpoint.
+
+On an external VM or container, Lakebase does not supply the server's Databricks identity automatically. Configure an approved service principal for audit storage. One supported setup is to inject these settings into the server process through the institution's secret manager:
+
+```text
+DATABRICKS_HOST=https://your-workspace.cloud.databricks.com
+DATABRICKS_AUTH_TYPE=oauth-m2m
+DATABRICKS_CLIENT_ID=<audit-service-principal-client-id>
+DATABRICKS_CLIENT_SECRET=<secret-from-secret-manager>
+MCP_LAKEBASE_ENDPOINT=projects/<project>/branches/<branch>/endpoints/<endpoint>
+PGHOST=<lakebase-host>
+PGPORT=5432
+PGDATABASE=<audit-database>
+PGUSER=<database-role-for-that-service-principal>
+MCP_STATE_SCHEMA=mcp_audit
+```
+
+Leave `MCP_STATE_DSN` empty for Lakebase. The service identity needs permission to obtain a database credential and a matching database role with access to the dedicated audit schema. Provision that role and its create/read/write permissions before starting the server. Plain PostgreSQL instead uses the credential in `MCP_STATE_DSN` and does not need this Lakebase OAuth setup. See [service principal authentication](https://docs.databricks.com/aws/en/dev-tools/auth/oauth-m2m).
+
+Keep audit credentials in the server process only. Do not load them into a user's CLI, `sign_in.py` or MCP proxy environment: authentication environment variables can override a named profile. For this explicit server setup, omit leftover `DATABRICKS_TOKEN`, `DATABRICKS_CONFIG_PROFILE` and personal config-file settings. User processes should use their own profile in a separate environment.
 
 Set `MCP_GATEWAY_CONFIG` to a private JSON file:
 
@@ -55,6 +76,8 @@ Start with `python -m clinical_data_mcp`. The server receives an individual Data
 Only the audit-storage connection uses the server's own credential. Keep the configuration private and restrict traffic to the intended gateway. Use stable institutional hosting for a permanent service.
 
 ### Databricks connection and services
+
+The deployer needs Workspace access, `USE CATALOG`/`USE SCHEMA` on the parents, and `CREATE SERVICE` on the schema. Creating the HTTP connection also requires `CREATE CONNECTION` on that schema; reusing one requires `USE CONNECTION` on it. These are deployment permissions, separate from the caller grants below. See [registration requirements](https://docs.databricks.com/aws/en/ai-gateway/register-mcp-service).
 
 Create a schema-level HTTP connection using **OAuth User to Machine Per User**. Its host and base path point to the external server; its authorization and token endpoints point to the approved Databricks workspace. SQL is the required source-query scope. Use a registered OAuth client for a browser-based institution-wide sign-in flow.
 
@@ -85,13 +108,29 @@ Grant users `EXECUTE` on their service and `USE CATALOG`/`USE SCHEMA` on its par
 
 ### User sign-in and client setup
 
-Each user first signs in with their own Databricks CLI profile. For the native public-client setup, run:
+On the user's computer, clone the repository and install the core package with `python3 -m venv .venv` and `.venv/bin/python -m pip install -e .`. Client sign-in does not need the server's retrieval models. The Databricks CLI is a separate install from the Python SDK; check `databricks version`. For the proxy route, also check `ug --version`.
+
+On macOS with Homebrew, install missing tools as follows:
 
 ```sh
+brew install databricks/tap/databricks
+brew install uv
+uv tool install git+https://github.com/databricks/unity-gateway
+```
+
+For other systems, follow the official [Databricks CLI](https://docs.databricks.com/aws/en/dev-tools/cli/install), [uv](https://docs.astral.sh/uv/getting-started/installation/) and [ug](https://docs.databricks.com/aws/en/ai-gateway/coding-agent-ug-cli) installation instructions. Keep server service-account variables out of this terminal and the desktop app's environment.
+
+Each user signs in with their own Databricks CLI profile, then completes provider sign-in:
+
+```sh
+databricks auth login --host https://your-workspace.cloud.databricks.com --profile your-profile
+databricks current-user me --profile your-profile
 .venv/bin/python scripts/sign_in.py --profile your-profile --service catalog.schema.your_service
 ```
 
 Open the printed URL and sign in with the same Databricks account. The helper validates OAuth state and exchanges the code through the MCP credential API. It then checks that the SQL identity matches the signed-in user; a mismatch removes that new provider credential. Databricks keeps the per-user credential and refreshes it. Tokens are not printed or saved in the repository. The local callback is required by this native client; do not use the gateway's browser-only Login button with its different callback URL. For a custom OAuth client, register its callback and pass `--client-id` and `--port` as needed.
+
+Verification can confirm the authenticated identity even when the test query is denied by table permissions or a row limit. A temporary connection failure leaves the saved credential in place and reports that verification is incomplete. After fixing the connection, repeat the same command with `--verify-only` to check the identity without a new login.
 
 Connect the MCP client to:
 
@@ -100,6 +139,8 @@ https://<workspace-hostname>/ai-gateway/mcp-services/<catalog>.<schema>.<service
 ```
 
 The client signs into the gateway as the same user. Verify that a tool response's `access.database_identity` is that person's SQL identity and `access.authorization` is `user_oauth`. Check successful and denied calls, source-table permission changes, row limits, persistent audit and the gateway monitoring report.
+
+For a local stdio client, `ug mcp-proxy --url <MCP-service-URL> --host <workspace-URL> --profile your-profile` forwards calls to this gateway. Check `ug mcp-proxy --help` for the installed version. Use the executable path returned by `command -v ug` in the desktop MCP configuration, preserve other entries, and restart the client.
 
 OAuth scope `sql` supports source queries and local hybrid retrieval. If Databricks vector search or hosted model endpoints are required, approve their additional scopes separately. See the [HTTP connection authentication guide](https://docs.databricks.com/aws/en/query-federation/http) and [MCP credential API](https://docs.databricks.com/aws/en/ai-gateway/mcp-service-reference).
 

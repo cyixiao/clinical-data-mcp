@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from anyio import to_thread
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 from databricks.sdk.credentials_provider import credentials_strategy
@@ -61,7 +62,7 @@ class GatewayAuth:
         if client is None:
             if scheme.lower() == "bearer" and token and settings.get("oauth") and self.sql:
                 try:
-                    scope.setdefault("state", {})["oauth_identity"] = oauth_identity(token, settings["oauth"], self.sql)
+                    scope.setdefault("state", {})["oauth_identity"] = await to_thread.run_sync(oauth_identity, token, settings["oauth"], self.sql)
                 except Exception:
                     pass
                 else:

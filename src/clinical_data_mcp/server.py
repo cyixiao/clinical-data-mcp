@@ -789,9 +789,13 @@ def search_notes_semantic(
         if len(originals) != 1:
             raise RuntimeError("An indexed note no longer matches the source. Refresh the note index.")
         note = originals[0]
-        if hashlib.sha256((note.get("text") or "").encode()).hexdigest() != match["text_sha256"]:
+        text = note.get("text") or ""
+        if hashlib.sha256(text.encode()).hexdigest() != match["text_sha256"]:
             raise RuntimeError("An indexed note has changed. Refresh the note index before searching again.")
-        notes.append(note | {"similarity_score": match["score"], "matching_chunk": match["chunk_text"]})
+        passage = match["chunk_text"]
+        if not isinstance(passage, str) or not passage or passage not in text:
+            raise RuntimeError("An indexed passage does not match the original note. Refresh the note index.")
+        notes.append(note | {"similarity_score": match["score"], "matching_chunk": passage})
     has_more = offset + len(notes) < len(ranked)
     return {"subject_id": subject_id, "query": query.strip(), "notes": notes, "returned_count": len(notes),
             "has_more": has_more, "next_offset": offset + len(notes) if has_more else None,

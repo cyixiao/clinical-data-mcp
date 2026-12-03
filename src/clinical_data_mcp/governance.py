@@ -10,8 +10,10 @@ import zlib
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
+from anyio import to_thread
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 from databricks.sdk.credentials_provider import credentials_strategy
@@ -271,11 +273,12 @@ class GovernedMCP(FastMCP):
 
     async def call_tool(self, name, arguments):
         try:
-            state = State()
-            event = state.start(name, arguments)
+            state = await to_thread.run_sync(State)
+            event = await to_thread.run_sync(state.start, name, arguments)
         except Exception:
             return CallToolResult(isError=True, content=[TextContent(type="text", text="Audit storage is unavailable. No tool query was executed.")])
         finished = False
+        identity = None
         context_token = None
         event_token = CURRENT_EVENT.set(event)
         user_key = session_key = None
@@ -285,9 +288,9 @@ class GovernedMCP(FastMCP):
                 request = context.request_context.request
             except ValueError:
                 request = None
-            identity = caller(request, self.local_client, self.sql)
+            identity = await to_thread.run_sync(caller, request, self.local_client, self.sql)
             session = request.headers.get("mcp-session-id", "stateless") if request is not None else self.local_session
-            user_key, session_key = state.identify(event, identity, session)
+            user_key, session_key = await to_thread.run_sync(state.identify, event, identity, session)
             allowed = {"admin": RESEARCH_TOOLS | PATIENT_TOOLS, "researcher": RESEARCH_TOOLS,
                        "physician": PATIENT_TOOLS}.get(identity["role"], set())
             if name not in allowed:
@@ -301,9 +304,13 @@ class GovernedMCP(FastMCP):
             parsed = tool.fn_metadata.arg_model.model_validate(tool.fn_metadata.pre_parse_json(arguments)).model_dump_one_level()
             context_token = CURRENT_CLIENT.set(identity["client"])
             minimum = number("MCP_MIN_CELL_COUNT", 11)
-            populations = self.population_query(name, parsed) if name in COHORT_TOOLS else []
-            output = await tool.run(arguments, context=context)
-            if populations and populations != self.population_query(name, parsed):
+            populations = await to_thread.run_sync(self.population_query, name, parsed) if name in COHORT_TOOLS else []
+            if tool.is_async:
+                output = await tool.run(arguments, context=context)
+            else:
+                kwargs = parsed | ({tool.context_kwarg: context} if tool.context_kwarg else {})
+                output = await to_thread.run_sync(partial(tool.fn, **kwargs))
+            if populations and populations != await to_thread.run_sync(self.population_query, name, parsed):
                 raise PolicyError("Cohort membership changed during the query. Please retry.")
             event["analysis_id"] = output.get("reproducibility", {}).get("analysis_id") or event["analysis_id"]
             if populations and min(map(len, populations)) < minimum:
@@ -326,7 +333,7 @@ class GovernedMCP(FastMCP):
             hashed = [{digest(state.key, subject) for subject in population} for population in populations]
             scope = digest(state.key, [identity["client"].config.host, os.environ.get("DATABRICKS_CATALOG"), os.environ.get("DATABRICKS_SCHEMA")])
             finished = True
-            state.finish(event, "suppressed" if suppressed else "allowed", rows, hashed, scope, user_key, session_key)
+            await to_thread.run_sync(state.finish, event, "suppressed" if suppressed else "allowed", rows, hashed, scope, user_key, session_key)
             output["access"] = {"notice": ACCESS_NOTICE, "event_id": event["event_id"], "role": identity["role"],
                                 "analysis_id": event["analysis_id"], "database_identity": identity["user"],
                                 "authorization": identity["credential_type"], "returned_rows": rows,
@@ -354,10 +361,14 @@ class GovernedMCP(FastMCP):
             if not finished:
                 event["error_type"] = type(error).__name__
                 event["reason"] = message
-                state.finish(event, status)
-            return CallToolResult(isError=True, content=[TextContent(type="text", text=json.dumps({
+                await to_thread.run_sync(state.finish, event, status)
+            failure = {
                 "error": message, "event_id": event["event_id"], "analysis_id": event["analysis_id"],
-                "access_notice": ACCESS_NOTICE}))])
+                "access_notice": ACCESS_NOTICE}
+            if identity is not None:
+                failure["access"] = {"database_identity": identity["user"], "authorization": identity["credential_type"],
+                                     "event_id": event["event_id"], "analysis_id": event["analysis_id"], "returned_rows": 0}
+            return CallToolResult(isError=True, content=[TextContent(type="text", text=json.dumps(failure))])
         finally:
             CURRENT_EVENT.reset(event_token)
             if context_token is not None:

@@ -1,5 +1,6 @@
 import argparse
 import hmac
+import json
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -10,6 +11,10 @@ from databricks.sdk.oauth import OAuthClient
 from databricks.sdk.service.catalog import McpServiceUserMappedCredentialLogin
 
 
+class IdentityMismatch(RuntimeError):
+    pass
+
+
 def verify_identity(workspace, service):
     expected = workspace.current_user.me().user_name
     response = httpx.post(workspace.config.host + "/ai-gateway/mcp-services/" + service.removeprefix("mcp-services/"),
@@ -18,10 +23,32 @@ def verify_identity(workspace, service):
             "name": "search_icd_codes", "arguments": {"disease_name": "heart failure", "limit": 1}}}, timeout=90)
     response.raise_for_status()
     result = response.json().get("result", {})
-    access = result.get("structuredContent", {}).get("access", {})
-    if result.get("isError") or access.get("authorization") != "user_oauth" or access.get("database_identity", "").lower() != expected.lower():
-        raise RuntimeError("The MCP SQL identity did not match the signed-in Databricks user.")
+    data = result.get("structuredContent") or {}
+    if not data:
+        for item in result.get("content", []):
+            if item.get("type") == "text":
+                try:
+                    data = json.loads(item["text"])
+                except (ValueError, KeyError):
+                    continue
+                if isinstance(data, dict) and data.get("access"):
+                    break
+    access = data.get("access", {}) if isinstance(data, dict) else {}
+    if not access.get("authorization") or not access.get("database_identity"):
+        raise RuntimeError("The MCP server did not return a verified SQL identity.")
+    if access["authorization"] != "user_oauth" or access["database_identity"].lower() != expected.lower():
+        raise IdentityMismatch("The MCP SQL identity did not match the signed-in Databricks user.")
     return expected
+
+
+def confirm_sign_in(workspace, service):
+    try:
+        return verify_identity(workspace, service)
+    except IdentityMismatch:
+        workspace.ai_gateway.delete_mcp_service_user_mapped_credential(name="mcp-services/" + service.removeprefix("mcp-services/"))
+        raise
+    except Exception as error:
+        raise RuntimeError("Sign-in was saved, but SQL identity verification could not finish. Check the service connection and permissions, then verify before using it.") from error
 
 
 def sign_in(workspace, service, client_id="databricks-cli", port=8020):
@@ -60,11 +87,7 @@ def sign_in(workspace, service, client_id="databricks-cli", port=8020):
         login=McpServiceUserMappedCredentialLogin(options={
             "authorization_code": callback["code"], "pkce_verifier": details["verifier"],
             "oauth_redirect_uri": redirect}))
-    try:
-        verify_identity(workspace, service)
-    except Exception:
-        workspace.ai_gateway.delete_mcp_service_user_mapped_credential(name="mcp-services/" + service.removeprefix("mcp-services/"))
-        raise
+    confirm_sign_in(workspace, service)
     print("Provider sign-in status:", result.provisioning_info.state.value, flush=True)
     return result
 
@@ -75,5 +98,10 @@ if __name__ == "__main__":
     parser.add_argument("--profile")
     parser.add_argument("--client-id", default="databricks-cli")
     parser.add_argument("--port", type=int, default=8020)
+    parser.add_argument("--verify-only", action="store_true")
     args = parser.parse_args()
-    sign_in(WorkspaceClient(profile=args.profile), args.service, args.client_id, args.port)
+    workspace = WorkspaceClient(profile=args.profile)
+    if args.verify_only:
+        print("Verified SQL user:", confirm_sign_in(workspace, args.service))
+    else:
+        sign_in(workspace, args.service, args.client_id, args.port)
