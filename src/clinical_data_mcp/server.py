@@ -86,7 +86,10 @@ def query(sql, values, client=None):
         response = api.get_statement(response.statement_id)
     if response.status.state.value != "SUCCEEDED":
         error = response.status.error
-        if error and error.error_code in {"PERMISSION_DENIED", "UNAUTHENTICATED", "INSUFFICIENT_PERMISSIONS"}:
+        code = getattr(error.error_code, "value", error.error_code) if error else None
+        message = (error.message or "") if error else ""
+        if code in {"PERMISSION_DENIED", "UNAUTHENTICATED", "INSUFFICIENT_PERMISSIONS"} or re.search(
+                r"\[(?:INSUFFICIENT_PERMISSIONS|INSUFFICIENT_PRIVILEGES)\]|\bSQLSTATE:\s*42501\b", message):
             raise PermissionError("Databricks denied access for the current user.")
         raise RuntimeError(f"Databricks query failed: {error.message if error else response.status.state.value}")
     if response.manifest.truncated:

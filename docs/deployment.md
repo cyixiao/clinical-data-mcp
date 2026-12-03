@@ -5,15 +5,17 @@ Commands below run from the repository root after [installation](../README.md#ho
 ## Access, privacy and audit
 
 
-Every MCP tool response includes an access notice. Local and Databricks Apps modes query with the user's Databricks permissions; gateway mode queries with the configured role's database service principal. Results may be incomplete within that access scope. The data owner can help with missing access.
+Every MCP tool response includes an access notice: outputs reflect the authenticated user's Databricks permissions, may be incomplete, and should be discussed with the data owner if expected information is missing. Local, Apps and per-user OAuth gateway deployments execute SQL as that user. Shared service credentials are a separate optional mode and do not provide individual database authorization.
 
 Research cohorts below 11 patients return a suppression marker instead of rows or exact counts. This includes empty cohorts, so the marker does not confirm whether any patient matched. Larger summaries hide small cells and their complements together. Corresponding percentages, intervals, tests and sparse standardized results are withheld when they could expose hidden cells. The researcher role receives counts from `search_cohort`, with summaries available through `get_cohort_overview`. Patient-level cohort rows require the admin role; patient-specific tools require physician/admin access. This prevents a summary-only user from reconstructing suppressed breakdowns by downloading the cohort's individual rows.
 
 The server compares a user's cohort memberships within the privacy window, including across new sessions. A new cohort that adds or removes fewer than 11 patients relative to a recent released cohort is refused. Memberships contain keyed hashes rather than raw patient IDs. These controls limit disclosure through repeated queries; they are not differential privacy or a substitute for institutional data-access rules.
 
-Each tool retains its documented pagination parameters and optional `max_chars` text control. Whole notes are preserved. There is no additional global row or byte cap, or cumulative call, row or cohort quota. `MCP_MIN_CELL_COUNT` and `MCP_WINDOW_SECONDS` configure the minimum cohort size and privacy-history window in `config/.env.example`.
+Each tool retains its pagination and optional `max_chars` text control. Whole notes are preserved. By default, an output may contain up to 100 rows and an authenticated user may receive 500 rows in a server-managed session lasting one hour. These are configurable project defaults, not institution-approved thresholds. Outputs that exceed a limit are withheld with an explanation; they are not silently truncated. Nested returned rows count toward the limit. Summaries count their returned rows, not the size of the source cohort.
 
-Each call has one audit event with time, verified SQL user, credential type, tool, redacted arguments, returned row count, status, duration and analysis ID when available. Patient identifiers and free text are HMAC-hashed with a persistent private key. Notes, tokens, passwords and raw SQL are excluded. SQL statements carry the event ID as a query tag, and their statement IDs are attached to the event. Failed or refused calls are recorded too. A storage failure prevents the response from being released.
+Session state is persistent and shared across processes. Reopening a chat, changing a client session ID or restarting the server does not reset the allowance. A new session starts after the previous one expires. There is no separate call-frequency quota or global response byte limit. Set `MCP_MAX_ROWS_PER_CALL`, `MCP_MAX_ROWS_PER_SESSION` and `MCP_SESSION_SECONDS` to the approved policy. `MCP_MIN_CELL_COUNT` and `MCP_WINDOW_SECONDS` control small-cell suppression and cohort-history checks.
+
+Each call has one audit event with time, verified SQL user, credential type, tool, redacted arguments, returned row count, status, duration and an analysis ID. Comparisons keep their reproducible analysis fingerprint; other calls have a unique analysis reference, including refused calls. Patient identifiers and free text are HMAC-hashed with a persistent private key. Notes, tokens, passwords and raw SQL are excluded. SQL statements carry the event ID as a query tag, and their statement IDs are attached to the event. Failed or refused calls are recorded too. A storage failure prevents the response from being released.
 
 Local audit and cohort history live in `data/governance/audit.sqlite`, excluded from Git. Keep this directory between restarts. To see calls, refusals, suppressed outputs and latency:
 
@@ -21,47 +23,75 @@ Local audit and cohort history live in `data/governance/audit.sqlite`, excluded 
 .venv/bin/python scripts/audit_report.py --hours 24
 ```
 
-## Gateway and MCP Service
+To include calls refused before they reach the server, set `MCP_AUDIT_SERVICES` to the comma-separated full names of the project MCP services and run the report with `--gateway`. The reporting identity needs read access to `system.access.audit`. Successful gateway calls are not counted twice. The report shows the actual gateway caller, status and time for upstream refusals. Their original arguments are not provided by the platform audit feed. Platform logs can arrive later than backend logs; the report includes the latest received event time.
 
-The governed route is:
+## Gateway and MCP Service
 
 ```text
 MCP client → Databricks gateway → Unity Catalog MCP Service → external MCP server → Databricks tables
 ```
 
-Host the server behind an HTTPS endpoint ending in `/mcp`. Install `requirements/hosted.txt` and the retrieval dependencies/models if hybrid search is needed. Set `MCP_AUTH_MODE=gateway`, `MCP_TRANSPORT=streamable-http`, and the source warehouse, catalog and schema. Use PostgreSQL for audit state. For Lakebase, `MCP_STATE_SCHEMA` selects a dedicated audit schema; the default is `mcp_audit`.
+### Server
 
-Create a database service principal for each project role. Grant only the required source-table `SELECT`, parent `USE CATALOG`/`USE SCHEMA`, and warehouse `CAN USE` permissions. The project Admin role does not need workspace administrator privileges. Keep the service principals' OAuth credentials in a private Databricks configuration file and set `MCP_GATEWAY_CREDENTIALS` to that file. Each profile must use `oauth-m2m` authentication.
+Host the Python server behind a stable HTTPS endpoint ending in `/mcp`. Install `requirements/hosted.txt` and the retrieval dependencies/models for hybrid search. Set `MCP_AUTH_MODE=gateway`, `MCP_TRANSPORT=streamable-http`, and the source warehouse, catalog and schema. Configure persistent PostgreSQL audit storage with `MCP_STATE_DSN`, or Lakebase with `MCP_LAKEBASE_ENDPOINT` and the `PG*` settings described below. `MCP_STATE_SCHEMA` selects the Lakebase audit schema.
 
-Set `MCP_GATEWAY_CONFIG` to a private JSON file with this structure:
+Set `MCP_GATEWAY_CONFIG` to a private JSON file:
 
 ```json
 {
   "url": "https://your-server.example/mcp",
-  "clients": [
-    {
-      "token_sha256": "SHA256_OF_A_RANDOM_MCP_TOKEN",
-      "profile": "mcp-admin",
-      "database_user": "DATABRICKS_SERVICE_PRINCIPAL_APPLICATION_ID",
-      "role": "admin",
-      "expires_at": 0
+  "oauth": {
+    "workspace_host": "https://your-workspace.cloud.databricks.com",
+    "roles": {
+      "researcher@example.org": "researcher",
+      "admin@example.org": "admin"
     }
-  ]
+  }
 }
 ```
 
-Replace the placeholders, set `expires_at` to the intended future Unix timestamp, and add a separate entry/profile/token for `researcher`. Generate independent random MCP tokens with at least 32 bytes of entropy. Store their hashes in this file and their original values in the corresponding Databricks HTTP connections. Keep credentials outside the repository, restrict local file access, and rotate both MCP tokens and database credentials before expiry. These MCP tokens are for this server only; they are not Databricks access tokens.
+Start with `python -m clinical_data_mcp`. The server receives an individual Databricks OAuth token and verifies it by querying `current_user()` in the configured workspace. That same token is used for source queries. A username header cannot select an identity. Unlisted users and invalid tokens are rejected; there is no fallback to the server owner's account. Source-table access remains subject to the user's Databricks grants. The project Admin role does not grant workspace administrator privileges.
 
-Start with `python -m clinical_data_mcp`. The HTTP server checks credentials before processing MCP requests, verifies the configured database principal through SQL, and rejects missing, expired or mismatched credentials. Use a trusted TLS proxy and restrict network access to the intended callers. A temporary tunnel is suitable for a development demonstration; permanent hosting needs a stable endpoint.
+Only the audit-storage connection uses the server's own credential. Keep the configuration private and restrict traffic to the intended gateway. Use stable institutional hosting for a permanent service.
 
-In Databricks, open **Unity Gateway → MCPs → + MCP → Connect an existing MCP server**. Choose the project catalog/schema and create one HTTP connection per role, using the server URL and that role's MCP bearer token. Create two services with explicit tool selections:
+### Databricks connection and services
+
+Create a schema-level HTTP connection using **OAuth User to Machine Per User**. Its host and base path point to the external server; its authorization and token endpoints point to the approved Databricks workspace. SQL is the required source-query scope. Use a registered OAuth client for a browser-based institution-wide sign-in flow.
+
+A native CLI setup can use the public `databricks-cli` client and PKCE, without a client secret. Create the connection with these options, substituting the two hosts:
+
+```json
+{
+  "host": "https://your-server.example",
+  "port": "443",
+  "base_path": "/mcp",
+  "client_id": "databricks-cli",
+  "client_secret": "",
+  "oauth_credential_exchange_method": "body_only",
+  "authorization_endpoint": "https://your-workspace.cloud.databricks.com/oidc/v1/authorize",
+  "token_endpoint": "https://your-workspace.cloud.databricks.com/oidc/v1/token",
+  "oauth_scope": "sql offline_access"
+}
+```
+
+Verify that the created connection's credential type is `OAUTH_U2M_MAPPING`. Register it as an MCP Service using the official API or **Unity Gateway → MCPs → + MCP → Connect an existing MCP server**. Set explicit tool selections:
 
 | Service | Tools |
 | --- | --- |
 | Researcher | `search_icd_codes`, `search_cohort`, `get_cohort_overview`, `compare_cohorts` |
 | Admin | All eight tools |
 
-Grant each project's users or groups `EXECUTE` on their service and `USE CATALOG`/`USE SCHEMA` on its parents. Keep `USE CONNECTION` restricted to service administrators; callers do not need it. Researcher users must not inherit access to the Admin service. Verify the explicit tool selections so future server tools are not exposed automatically.
+Grant users `EXECUTE` on their service and `USE CATALOG`/`USE SCHEMA` on its parents. Ordinary callers do not need `USE CONNECTION`. Keep Researcher users out of the Admin service. Grant the SQL warehouse and source-table permissions appropriate to each user; the MCP role map does not grant them.
+
+### User sign-in and client setup
+
+Each user first signs in with their own Databricks CLI profile. For the native public-client setup, run:
+
+```sh
+.venv/bin/python scripts/sign_in.py --profile your-profile --service catalog.schema.your_service
+```
+
+Open the printed URL and sign in with the same Databricks account. The helper validates OAuth state and exchanges the code through the MCP credential API. It then checks that the SQL identity matches the signed-in user; a mismatch removes that new provider credential. Databricks keeps the per-user credential and refreshes it. Tokens are not printed or saved in the repository. The local callback is required by this native client; do not use the gateway's browser-only Login button with its different callback URL. For a custom OAuth client, register its callback and pass `--client-id` and `--port` as needed.
 
 Connect the MCP client to:
 
@@ -69,11 +99,13 @@ Connect the MCP client to:
 https://<workspace-hostname>/ai-gateway/mcp-services/<catalog>.<schema>.<service>
 ```
 
-The client signs in to Databricks. The gateway records that caller and enforces service access and tool selection. The backend authenticates a separate, role-specific connection token and executes SQL as the pinned database service principal. Its response names that database identity. This is service-identity access, not end-user SQL delegation. Apply per-user database authorization through an approved per-user authentication design when required. Do not place connection tokens in end-user client configurations.
+The client signs into the gateway as the same user. Verify that a tool response's `access.database_identity` is that person's SQL identity and `access.authorization` is `user_oauth`. Check successful and denied calls, source-table permission changes, row limits, persistent audit and the gateway monitoring report.
 
-Cohort privacy history is shared by callers of the same database service principal in this mode. The database identities and connection credentials should remain with service operators; ordinary users only need access to their MCP Service.
+OAuth scope `sql` supports source queries and local hybrid retrieval. If Databricks vector search or hosted model endpoints are required, approve their additional scopes separately. See the [HTTP connection authentication guide](https://docs.databricks.com/aws/en/query-federation/http) and [MCP credential API](https://docs.databricks.com/aws/en/ai-gateway/mcp-service-reference).
 
-Check allowed and denied tool calls, cross-service access, expired credentials and unauthenticated requests. Verify calls in `system.access.audit` (`mcpCall`) and `system.ai_gateway.usage` (`MCP_SERVICE`), alongside the backend query audit. Databricks Apps cannot be registered as an external MCP Service; use a separate external host for this route. See [MCP Service registration](https://docs.databricks.com/aws/en/ai-gateway/register-mcp-service) and [permissions and audit](https://docs.databricks.com/aws/en/ai-gateway/govern-mcp-service).
+### Optional service-account mode
+
+For unattended workloads, the server also accepts separately configured connection tokens mapped to pinned OAuth M2M database profiles. These belong under `clients` in the private gateway configuration, with `token_sha256`, `profile`, `database_user`, `role` and `expires_at`. Set `MCP_GATEWAY_CREDENTIALS` to the private profile file. This mode queries as a service account and is not the per-user route above. Omit `clients` when deploying individual-user access only.
 
 ## Databricks Apps
 

@@ -92,6 +92,7 @@ class State:
             db.execute("CREATE TABLE IF NOT EXISTS mcp_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS mcp_events (event_id TEXT PRIMARY KEY, started DOUBLE PRECISION NOT NULL, user_key TEXT, session_key TEXT, rows_returned INTEGER NOT NULL, status TEXT NOT NULL, event TEXT NOT NULL)")
             db.execute("CREATE INDEX IF NOT EXISTS mcp_events_user ON mcp_events(user_key, started)")
+            db.execute("CREATE TABLE IF NOT EXISTS mcp_sessions (user_key TEXT PRIMARY KEY, session_key TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS mcp_populations (user_key TEXT NOT NULL, scope TEXT NOT NULL, population TEXT NOT NULL, created DOUBLE PRECISION NOT NULL)")
             row = db.execute("SELECT value FROM mcp_settings WHERE name = 'hmac_key'").fetchone()
             if row is None:
@@ -143,8 +144,11 @@ class State:
         event = {"event_id": uuid.uuid4().hex, "timestamp": datetime.fromtimestamp(now, timezone.utc).isoformat(),
                  "tool": name if name in RESEARCH_TOOLS | PATIENT_TOOLS else "unknown_tool",
                  "arguments": safe_arguments(arguments, self.key), "user": None, "credential_type": None,
-                 "returned_row_count": 0, "analysis_id": None, "status": "pending", "statement_ids": [],
+                 "returned_row_count": 0, "analysis_id": uuid.uuid4().hex, "status": "pending", "statement_ids": [],
                  "policy": {"minimum_cell_count": number("MCP_MIN_CELL_COUNT", 11),
+                            "max_rows_per_call": number("MCP_MAX_ROWS_PER_CALL", 100),
+                            "max_rows_per_session": number("MCP_MAX_ROWS_PER_SESSION", 500),
+                            "session_seconds": number("MCP_SESSION_SECONDS", 3600),
                             "cohort_history_seconds": number("MCP_WINDOW_SECONDS", 3600)}}
         with self.transaction() as db:
             db.execute("INSERT INTO mcp_events VALUES (?, ?, NULL, NULL, 0, 'pending', ?)",
@@ -154,9 +158,19 @@ class State:
     def identify(self, event, identity, session):
         event.update(user=identity["user"], role=identity["role"], credential_type=identity["credential_type"])
         user_key = digest(self.key, identity["user"].lower())
-        session_key = digest(self.key, [identity["user"].lower(), session])
-        event["session_id"] = session_key
         with self.transaction() as db:
+            now = time.time()
+            row = db.execute("SELECT session_key, expires FROM mcp_sessions WHERE user_key = ?", (user_key,)).fetchone()
+            if row is None or row[1] <= now:
+                session_key = uuid.uuid4().hex
+                expires = now + number("MCP_SESSION_SECONDS", 3600)
+                db.execute("INSERT INTO mcp_sessions VALUES (?, ?, ?) ON CONFLICT (user_key) DO UPDATE SET session_key = excluded.session_key, expires = excluded.expires",
+                           (user_key, session_key, expires))
+            else:
+                session_key, expires = row
+            event.update(session_id=session_key, session_expires_at=datetime.fromtimestamp(expires, timezone.utc).isoformat(),
+                         transport_session=digest(self.key, [identity["user"].lower(), session]),
+                         database_identity=identity["user"])
             db.execute("UPDATE mcp_events SET user_key = ?, session_key = ?, event = ? WHERE event_id = ?",
                        (user_key, session_key, json.dumps(event), event["event_id"]))
         return user_key, session_key
@@ -166,7 +180,14 @@ class State:
         since = now-number("MCP_WINDOW_SECONDS", 3600)
         reason = None
         with self.transaction() as db:
-            if populations:
+            if rows > number("MCP_MAX_ROWS_PER_CALL", 100):
+                reason = "The output exceeds the per-call row limit. Request fewer rows or a narrower scope."
+            if rows and not reason:
+                used = db.execute("SELECT COALESCE(SUM(rows_returned), 0) FROM mcp_events WHERE user_key = ? AND session_key = ? AND event_id <> ?",
+                                  (user_key, session_key, event["event_id"])).fetchone()[0]
+                if used + rows > number("MCP_MAX_ROWS_PER_SESSION", 500):
+                    reason = "The return-row allowance for this session has been reached. Contact the data owner if more access is needed."
+            if populations and not reason:
                 previous = db.execute("SELECT population FROM mcp_populations WHERE user_key = ? AND scope = ? AND created >= ?",
                                       (user_key, scope, since)).fetchall()
                 seen = [set(json.loads(zlib.decompress(base64.b64decode(r[0])))) for r in previous]
@@ -253,7 +274,7 @@ class GovernedMCP(FastMCP):
             state = State()
             event = state.start(name, arguments)
         except Exception:
-            return CallToolResult(isError=True, content=[TextContent(type="text", text="Audit storage is unavailable. No query was executed.")])
+            return CallToolResult(isError=True, content=[TextContent(type="text", text="Audit storage is unavailable. No tool query was executed.")])
         finished = False
         context_token = None
         event_token = CURRENT_EVENT.set(event)
@@ -284,7 +305,7 @@ class GovernedMCP(FastMCP):
             output = await tool.run(arguments, context=context)
             if populations and populations != self.population_query(name, parsed):
                 raise PolicyError("Cohort membership changed during the query. Please retry.")
-            event["analysis_id"] = output.get("reproducibility", {}).get("analysis_id")
+            event["analysis_id"] = output.get("reproducibility", {}).get("analysis_id") or event["analysis_id"]
             if populations and min(map(len, populations)) < minimum:
                 output = hidden(minimum)
                 output["patient_count"] = f"<{minimum}"
@@ -307,10 +328,13 @@ class GovernedMCP(FastMCP):
             finished = True
             state.finish(event, "suppressed" if suppressed else "allowed", rows, hashed, scope, user_key, session_key)
             output["access"] = {"notice": ACCESS_NOTICE, "event_id": event["event_id"], "role": identity["role"],
-                                "returned_rows": rows, "minimum_cell_count": minimum}
+                                "analysis_id": event["analysis_id"], "database_identity": identity["user"],
+                                "authorization": identity["credential_type"], "returned_rows": rows,
+                                "minimum_cell_count": minimum, "row_limits": event["policy"],
+                                "session_expires_at": event["session_expires_at"]}
             if identity["credential_type"] == "gateway_service":
                 output["access"].update(database_identity=identity["user"], authorization="gateway_service",
-                    notice="This output reflects the MCP service's Databricks permissions. Individual gateway callers are recorded in Databricks audit logs.")
+                    notice="This output reflects the MCP service's Databricks permissions and may be incomplete. Contact the data owner if expected information is unavailable. Individual gateway callers are recorded in Databricks audit logs.")
             return tool.fn_metadata.convert_result(output)
         except Exception as error:
             cause = error
@@ -332,7 +356,8 @@ class GovernedMCP(FastMCP):
                 event["reason"] = message
                 state.finish(event, status)
             return CallToolResult(isError=True, content=[TextContent(type="text", text=json.dumps({
-                "error": message, "event_id": event["event_id"], "access_notice": ACCESS_NOTICE}))])
+                "error": message, "event_id": event["event_id"], "analysis_id": event["analysis_id"],
+                "access_notice": ACCESS_NOTICE}))])
         finally:
             CURRENT_EVENT.reset(event_token)
             if context_token is not None:
