@@ -1,0 +1,11 @@
+# Retrieval dependencies for Intel macOS, where torch 2.15 is unavailable (last x86_64 macOS build: 2.2.2).
+# Use in a separate environment; then run scripts/convert_cross_encoder_safetensors.py once after preparing the models.
+mcp==1.30.0
+databricks-sdk==0.153.0
+python-dotenv==1.2.4
+numpy==1.26.4
+scipy==1.17.1
+torch==2.2.2
+transformers==4.57.6
+nltk==3.10.4
+huggingface-hub==0.36.2

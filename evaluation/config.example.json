@@ -1,0 +1,14 @@
+{
+  "databricks_profile": "your-cli-profile",
+  "warehouse_id": "your-sql-warehouse-id",
+  "catalog": "your-catalog",
+  "schema": "your-schema",
+  "repo": "..",
+  "results_dir": "results",
+  "row_limits": {
+    "MCP_MAX_ROWS_PER_CALL": "1000",
+    "MCP_MAX_ROWS_PER_SESSION": "10000",
+    "MCP_MIN_CELL_COUNT": "11"
+  },
+  "split_rule": "held-out patients: subject_id % 10 >= 3; development patients: subject_id % 10 in (0, 1, 2)"
+}

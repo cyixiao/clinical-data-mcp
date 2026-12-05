@@ -19,10 +19,12 @@ The tools use MIMIC tables in Databricks. Patient tools require `subject_id`; co
 
 ```text
 src/clinical_data_mcp/   MCP server, analysis, retrieval and access controls
-scripts/                Startup, indexing, model setup and audit commands
+scripts/                Startup, data loading, indexing, model setup and audit commands
 config/                 Environment and MCP client examples
-requirements/           Optional retrieval and hosted dependencies
+requirements/           Optional retrieval, hosted and development dependencies
 docs/                   Tool arguments and examples
+tests/                  Offline unit tests (synthetic data, no Databricks access)
+evaluation/             Accuracy, governance, authorization and retrieval evaluation against Databricks
 ```
 
 `requirements.txt` pins the core dependencies. `pyproject.toml` defines the Python package.
@@ -57,6 +59,30 @@ The server waits for MCP requests. To connect a client, use `config/mcp_client_c
 Local use is through stdio. Each person signs in with their own Databricks CLI profile. The server checks the SQL user identity and applies that user's table permissions. Local mode cannot serve tools over HTTP with the owner's credentials.
 
 For governed access, register the external server as a Unity Catalog MCP Service and connect the client to the Databricks gateway endpoint. Separate Researcher and Admin services control which tools each role can call. Each user authorizes their own Databricks account. The server queries with that user's OAuth token and records the verified SQL identity. Small-cohort protection, configurable return-row limits and persistent audit apply to each call. Databricks Apps with delegated user authorization is also supported as a separate deployment option.
+
+## Loading the data
+
+`scripts/load_mimic_tables.py` loads the prepared Parquet files (one folder per table) into the catalog and schema named in `.env`, then validates the eight tables. Each step can be re-run safely and never overwrites existing files or tables:
+
+```sh
+.venv/bin/python scripts/load_mimic_tables.py reference --source <parquet-dir>   # aggregate statistics; needs pyarrow
+.venv/bin/python scripts/load_mimic_tables.py upload --source <parquet-dir>
+.venv/bin/python scripts/load_mimic_tables.py create
+.venv/bin/python scripts/load_mimic_tables.py validate
+```
+
+Validation checks column names, order and types, row and null counts, unique note IDs, note-text length and line breaks, date ranges, and admission and patient linkage.
+
+## Tests and evaluation
+
+```sh
+.venv/bin/python -m pip install -r requirements/dev.txt
+.venv/bin/python -m pytest tests
+```
+
+The unit tests use a synthetic SQL backend and need no workspace or clinical data. `evaluation/` runs the tools against Databricks; see [its README](evaluation/README.md).
+
+On Intel Macs, where the pinned torch release is unavailable, hybrid retrieval can use `requirements/retrieval-intel-mac.txt` in a separate environment, followed once by `scripts/convert_cross_encoder_safetensors.py data/retrieval_models`.
 
 ## More details
 
