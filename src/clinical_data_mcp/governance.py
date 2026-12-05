@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -25,6 +26,7 @@ from pydantic import ValidationError
 from .disclosure import COHORT_TOOLS, hidden, protect, row_count
 
 
+log = logging.getLogger("clinical_data_mcp.governance")
 CURRENT_CLIENT = ContextVar("current_workspace", default=None)
 CURRENT_EVENT = ContextVar("current_audit_event", default=None)
 RESEARCH_TOOLS = {"search_icd_codes", "search_cohort", "get_cohort_overview", "compare_cohorts"}
@@ -275,7 +277,8 @@ class GovernedMCP(FastMCP):
         try:
             state = await to_thread.run_sync(State)
             event = await to_thread.run_sync(state.start, name, arguments)
-        except Exception:
+        except Exception as error:
+            log.error("Audit storage unavailable (%s): %s", type(error).__name__, str(error)[:300])
             return CallToolResult(isError=True, content=[TextContent(type="text", text="Audit storage is unavailable. No tool query was executed.")])
         finished = False
         identity = None
@@ -358,6 +361,9 @@ class GovernedMCP(FastMCP):
                 message, status = str(cause), "error"
             else:
                 message, status = "The query could not be completed. Check inputs and permissions, or contact the data owner with the event ID.", "error"
+            # Type names only: exception messages from data queries are not written to logs.
+            log.warning("Tool call %s ended with status %s (%s; cause %s)", event["event_id"], status,
+                        type(error).__name__, type(cause).__name__)
             if not finished:
                 event["error_type"] = type(error).__name__
                 event["reason"] = message

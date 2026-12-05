@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from pydantic import StrictInt
 from scipy import stats
 from .cohort_analysis import add_analysis_details
-from .governance import CURRENT_CLIENT, CURRENT_EVENT, GovernedMCP, InputError
+from .governance import CURRENT_CLIENT, CURRENT_EVENT, GovernedMCP, InputError, PolicyError
 
 load_dotenv(Path.cwd() / ".env")
 
@@ -56,7 +56,13 @@ def local_workspace():
 
 
 def workspace():
-    return CURRENT_CLIENT.get() or local_workspace()
+    client = CURRENT_CLIENT.get()
+    if client is not None:
+        return client
+    # Hosted modes must never fall back to the server process's own Databricks identity.
+    if os.environ.get("MCP_AUTH_MODE", "local") != "local":
+        raise PolicyError("No verified user credential is available for this query.")
+    return local_workspace()
 
 
 def query(sql, values, client=None):
@@ -153,7 +159,10 @@ def search_patient_notes(
         if value is not None:
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
                 raise InputError(f"{name} must use YYYY-MM-DD.")
-            date.fromisoformat(value)
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                raise InputError(f"{name} must be a valid calendar date in YYYY-MM-DD.") from None
             values[name] = value
     if start_date and end_date and start_date > end_date:
         raise InputError("start_date must be on or before end_date.")
@@ -462,7 +471,10 @@ def cohort_query(diagnosis_keyword=None, icd_code=None, icd_version=None, gender
         if value is not None:
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
                 raise InputError(f"{name} must use YYYY-MM-DD.")
-            date.fromisoformat(value)
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                raise InputError(f"{name} must be a valid calendar date in YYYY-MM-DD.") from None
             values[name] = value
             filters.append(f"CAST(a.admittime AS DATE) {operator} CAST(:{name} AS DATE)")
     if start_date and end_date and start_date > end_date:
@@ -857,6 +869,8 @@ def cohort_populations(name, arguments):
         {key: value for key, value in arguments.items() if key in fields}]
     populations = []
     for selected in filters:
+        if not isinstance(selected, dict) or set(selected) - fields:
+            raise InputError("Use search_cohort filter names in cohort_a and cohort_b.")
         sql, values = cohort_query(**selected)
         rows = query(sql + " SELECT DISTINCT subject_id FROM cohort ORDER BY subject_id LIMIT 500001", values)
         if len(rows) > 500000:

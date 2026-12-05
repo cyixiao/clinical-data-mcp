@@ -38,7 +38,11 @@ def report(hours=24, include_gateway=False, query=None):
     native = []
     if include_gateway:
         if query is None:
-            from clinical_data_mcp.server import query
+            from clinical_data_mcp.server import local_workspace, query as server_query
+
+            # The report runs as its own operator identity, passed explicitly (no implicit fallback).
+            def query(sql, values):
+                return server_query(sql, values, client=local_workspace())
         native = gateway_events(hours, query)
         for item in native:
             if int(item["status_code"]) in {401, 403}:
