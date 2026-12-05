@@ -39,10 +39,11 @@ def mcp_config(path, state_dir):
     path.write_text(json.dumps({"mcpServers": {"clinical-data-mcp": {"command": server_python, "args": ["-m", "clinical_data_mcp"], "env": env}}}, indent=2))
 
 
-def run_claude(question, workdir, mcp_json, transcript):
+def run_claude(question, workdir, mcp_json, transcript, allow_read=False):
     cmd = ["claude", "-p", question, "--model", CONFIG["claude_model"], "--effort", CONFIG.get("claude_effort", "high"),
            "--output-format", "stream-json", "--verbose", "--no-session-persistence",
-           "--strict-mcp-config", "--mcp-config", str(mcp_json), "--tools", "", "--allowedTools", "mcp__clinical-data-mcp",
+           "--strict-mcp-config", "--mcp-config", str(mcp_json), "--tools", "Read" if allow_read else "",
+           "--allowedTools", "mcp__clinical-data-mcp" + (" Read" if allow_read else ""),
            "--setting-sources", "", "--system-prompt", SYSTEM_PROMPT]
     env = os.environ | {"MCP_TOOL_TIMEOUT": "900000", "MCP_TIMEOUT": "120000"}
     start = time.time()
@@ -84,6 +85,8 @@ def main():
     ap.add_argument("--split", choices=["dev", "heldout"], default="dev")
     ap.add_argument("--ids", help="comma-separated question IDs (overrides --split)")
     ap.add_argument("--run-id")
+    ap.add_argument("--allow-read", action="store_true",
+                    help="sensitivity check: let Claude read tool outputs that Claude Code saves to a file when they are too large")
     a = ap.parse_args()
     wanted = set(a.ids.split(",")) if a.ids else None
     chosen = [q for q in QUESTIONS if (q["id"] in wanted if wanted else q["split"] == a.split)]
@@ -94,7 +97,7 @@ def main():
     qfile = Path(__file__).with_name("questions.py")
     meta = run_metadata("end_to_end_requests") | {"run_id": run_id, "model": CONFIG["claude_model"], "effort": CONFIG.get("claude_effort", "high"),
                                                    "system_prompt": SYSTEM_PROMPT, "questions_sha256": hashlib.sha256(qfile.read_bytes()).hexdigest(),
-                                                   "claude_code_version": subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip()}
+                                                   "allow_read": a.allow_read, "claude_code_version": subprocess.run(["claude", "--version"], capture_output=True, text=True).stdout.strip()}
     records = []
     for q in chosen:
         rec = {"id": q["id"], "split": q["split"], "category": q["category"], "expected_tools": q["tools"]}
@@ -106,7 +109,7 @@ def main():
             mcp_json = out_dir / "mcp" / f"{q['id']}.json"
             mcp_config(mcp_json, out_dir / "state" / q["id"])
             transcript = out_dir / "transcripts" / f"{q['id']}.jsonl"
-            seconds, code, stderr = run_claude(question, workdir, mcp_json, transcript)
+            seconds, code, stderr = run_claude(question, workdir, mcp_json, transcript, a.allow_read)
             init, calls, answer, final = parse(transcript)
             auto = score(params, reference, calls, answer)
             rec |= {"answer": answer, "calls": [{"name": c["name"].replace("mcp__clinical-data-mcp__", ""), "input": c["input"], "result": c["result"]} for c in calls],
