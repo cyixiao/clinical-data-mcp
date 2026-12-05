@@ -10,5 +10,9 @@
     "MCP_MAX_ROWS_PER_SESSION": "10000",
     "MCP_MIN_CELL_COUNT": "11"
   },
-  "split_rule": "held-out patients: subject_id % 10 >= 3; development patients: subject_id % 10 in (0, 1, 2)"
+  "split_rule": "held-out patients: subject_id % 10 >= 3; development patients: subject_id % 10 in (0, 1, 2)",
+  "claude_model": "claude-opus-5-5",
+  "claude_effort": "high",
+  "server_python": "/path/to/python-with-retrieval-deps",
+  "retrieval_model_dir": "../data/retrieval_models"
 }
