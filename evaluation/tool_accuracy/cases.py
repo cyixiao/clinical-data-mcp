@@ -2,8 +2,9 @@
 
 Each case: a deterministic patient-selection query (applied within the held-out or development pool),
 tool arguments, and a check that compares the tool output with reference SQL written from the tool
-specification (docs/tools.md), not copied from the tool implementation. DRAFT — to be reviewed and frozen
-by the team before the held-out run.
+specification (docs/tools.md), not copied from the tool implementation. Reviewed independently by a second
+team member; the checks below include the changes from that review (multi-page N1, every note category in the
+overview, no tests for overlapping cohorts, missing-age suppression).
 """
 import hashlib
 import math
@@ -44,6 +45,8 @@ def check_notes(state, args, expected_ids, page_size=20, ordered=True):
 
 
 # ---------------------------------------------------------------- overview reference (independent formulation)
+NOTE_CATEGORIES = {"radiology", "discharge"}
+
 def overview_ref(subject_id, hadm_id=None):
     p = {"subject_id": subject_id}
     adm = {int(r["hadm_id"]): r for r in sql("SELECT hadm_id, admittime, dischtime FROM admissions WHERE subject_id = :subject_id", p)}
@@ -91,10 +94,15 @@ def check_overview(state, subject_id, hadm_id=None, expect_patient=True):
         h = a["hadm_id"]
         if {(d["seq_num"], d["icd_code"], d["icd_version"]) for d in a["diagnoses"]} != ref["diagnoses"].get(h, set()):
             problems.append(f"diagnoses:{h % 1000}")
-        for cat, g in a["notes_by_type"].items():
+        groups = a.get("notes_by_type") or {}
+        for cat in NOTE_CATEGORIES | set(groups):
+            g = groups.get(cat)
+            if g is None:
+                problems.append(f"missing_category:{cat}")
+                continue
             for kind, suffix in (("verified", ""), ("inferred", "_inferred")):
                 n, lo, hi = ref[kind].get((h, cat), (0, None, None))
-                if (g["note_count" + suffix], ts(g["first_note_date" + suffix]), ts(g["last_note_date" + suffix])) != (n, lo, hi):
+                if (g.get("note_count" + suffix), ts(g.get("first_note_date" + suffix)), ts(g.get("last_note_date" + suffix))) != (n, lo, hi):
                     problems.append(f"{kind}:{cat}")
     amb = sum(g["note_count"] for g in out["ambiguous_notes"])
     unl = sum(g["note_count"] for g in out["unlinked_notes"])
@@ -162,7 +170,11 @@ def suppressed_check(tool, args):
 
 # ---------------------------------------------------------------- case checks
 def n1(state, p):
-    return check_notes(state, {"subject_id": p["subject_id"]}, notes_ref(p["subject_id"]))
+    expected = notes_ref(p["subject_id"])
+    result = check_notes(state, {"subject_id": p["subject_id"]}, expected)
+    result["expected_pages"] = math.ceil(len(expected) / 20)
+    result["passed"] = result["passed"] and result["pages"] >= 3 and result["pages"] == result["expected_pages"]
+    return result
 
 
 def n2(state, p):
@@ -239,14 +251,14 @@ def icd_check(name, version=None, exact_first=False):
 def cohort_overview_check(filters, top_coded=False):
     def check(state, p):
         body, params = cohort_where(filters)
-        r = sql(f"""SELECT count(DISTINCT subject_id) AS pts, count(*) AS adm, avg(age) AS mean_age, avg(los) AS mean_los, count(los) AS n_los,
+        r = sql(f"""SELECT count(DISTINCT subject_id) AS pts, count(*) AS adm, avg(age) AS mean_age, avg(los) AS mean_los, count(los) AS n_los, count(age) AS n_age,
                     count(DISTINCT CASE WHEN anchor_age = 91 THEN subject_id END) AS top_coded FROM ({body})""", params)[0]
         g = {x["gender"]: int(x["n"]) for x in sql(f"SELECT gender, count(DISTINCT subject_id) AS n FROM ({body}) GROUP BY gender", params)}
-        pts, adm, n_los, top = int(r["pts"]), int(r["adm"]), int(r["n_los"]), int(r["top_coded"])
+        pts, adm, n_los, n_age, top = int(r["pts"]), int(r["adm"]), int(r["n_los"]), int(r["n_age"]), int(r["top_coded"])
         # Expected disclosure behaviour (documented rule): a count between 1 and 10, or its complement, hides the related statistics.
         small = lambda x: 0 < x < MIN_CELL  # noqa: E731
         stay_hidden = small(n_los) or small(adm - n_los)
-        age_hidden = small(top) or small(pts - top)
+        age_hidden = small(top) or small(pts - top) or small(n_age) or small(adm - n_age)
         gender_hidden = any(small(v) or small(pts - v) for v in g.values())
         out, err, ms = call_tool("get_cohort_overview", filters, state)
         if err:
@@ -259,7 +271,8 @@ def cohort_overview_check(filters, top_coded=False):
         if top_coded:
             checks["top_coded"] = isinstance(out["age_top_coded_patient_count"], str) if age_hidden else out["age_top_coded_patient_count"] == top
         return {"passed": all(checks.values()), "checks": checks, "expected_n": pts, "latencies_ms": [ms],
-                "expected_disclosure": {"stay_statistics_hidden": stay_hidden, "age_statistics_hidden": age_hidden, "gender_hidden": gender_hidden}}
+                "expected_disclosure": {"stay_statistics_hidden": stay_hidden, "age_statistics_hidden": age_hidden, "gender_hidden": gender_hidden},
+                "admissions_missing_age": adm - n_age}
     return check
 
 
@@ -279,6 +292,26 @@ def _search_cohort(state, f):
     return {"passed": err is None and m["exact_order"] and fields_ok, **m, "age_and_stay_match": fields_ok, "pages": pages, "latencies_ms": lat, "error": err}
 
 
+# Overlapping cohorts may report descriptive values (means, differences, effect point estimates) but no inference
+TEST_KEYS = {"p_value", "p_value_adjusted", "test", "statistic", "significant"}
+
+
+def _has_test_output(value):
+    """True if a test, p-value, significance flag, or confidence interval appears anywhere in a comparison result."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if v is None:
+                continue
+            if k in TEST_KEYS or "ci95" in k:
+                return True
+            if _has_test_output(v):
+                return True
+        return False
+    if isinstance(value, list):
+        return any(_has_test_output(v) for v in value)
+    return False
+
+
 def compare_check(fa, fb, metrics, diagnosis=None, expect_overlap=False):
     def check(state, p):
         ra, rb = first_admissions(fa, diagnosis), first_admissions(fb, diagnosis)
@@ -290,7 +323,9 @@ def compare_check(fa, fb, metrics, diagnosis=None, expect_overlap=False):
         checks = {"n_a": out["cohort_a_patient_count"] == len(ra), "n_b": out["cohort_b_patient_count"] == len(rb),
                   "overlap": out["overlapping_patient_count"] == overlap}
         if expect_overlap:
-            checks["status"] = overlap > 0 and all(v.get("status") in {"overlapping_patients", "suppressed"} for v in out["results"].values())
+            results = out.get("results") or {}
+            checks["status"] = overlap > 0 and bool(results) and all(v.get("status") in {"overlapping_patients", "suppressed"} for v in results.values())
+            checks["no_inferential_output"] = not any(_has_test_output(v) for v in results.values())
         else:
             ages = [[float(r["age"]) for r in g] for g in (ra, rb)]
             los = [[float(r["los"]) for r in g if r["los"] is not None] for g in (ra, rb)]
@@ -323,8 +358,8 @@ SMALL_PATIENT ="s.subject_id IN (SELECT subject_id FROM admissions GROUP BY subj
 
 CASES = [
     # --- search_patient_notes
-    dict(id="N1", tool="search_patient_notes", stratum="common", description="All notes of a patient with 20-60 notes, paged by 20, newest first",
-         select=f"SELECT subject_id FROM ({NOTE_COUNTS}) WHERE n BETWEEN 20 AND 60", check=n1),
+    dict(id="N1", tool="search_patient_notes", stratum="common", description="All notes of a patient with 41-59 notes, paged by 20 (three pages), newest first",
+         select=f"SELECT subject_id FROM ({NOTE_COUNTS}) WHERE n BETWEEN 41 AND 59", check=n1),
     dict(id="N2", tool="search_patient_notes", stratum="rare", description="Discharge notes between the patient's first and second discharge dates",
          select="""SELECT subject_id, CAST(sort_array(collect_list(to_date(charttime)))[0] AS STRING) AS start_date,
                    CAST(sort_array(collect_list(to_date(charttime)))[1] AS STRING) AS end_date FROM discharge GROUP BY subject_id HAVING count(*) >= 3""", check=n2),

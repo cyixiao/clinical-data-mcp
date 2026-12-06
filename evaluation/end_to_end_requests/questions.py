@@ -231,9 +231,14 @@ def cohort_then_patient_q(filters, wording):
 
 def admissions_then_discharge_q(split, k, wording):
     def build():
-        p = pick("SELECT subject_id FROM discharge GROUP BY subject_id HAVING count(*) BETWEEN 2 AND 4", split, k)
-        r = sql("""SELECT d.note_id, d.hadm_id FROM discharge d JOIN admissions a ON d.hadm_id = a.hadm_id AND a.subject_id = d.subject_id
-                   WHERE d.subject_id = :s ORDER BY a.admittime DESC, d.charttime DESC LIMIT 1""", {"s": p["subject_id"]})[0]
+        # latest admission first, then require that it has a discharge summary
+        latest = """SELECT subject_id, hadm_id FROM (SELECT subject_id, hadm_id,
+                        row_number() OVER (PARTITION BY subject_id ORDER BY admittime DESC, hadm_id DESC) AS rn FROM admissions) WHERE rn = 1"""
+        p = pick(f"""SELECT l.subject_id FROM ({latest}) l
+                     WHERE l.subject_id IN (SELECT subject_id FROM discharge GROUP BY subject_id HAVING count(*) BETWEEN 2 AND 4)
+                     AND EXISTS (SELECT 1 FROM discharge d WHERE d.hadm_id = l.hadm_id AND d.subject_id = l.subject_id)""", split, k)
+        r = sql(f"""SELECT d.note_id, d.hadm_id FROM ({latest}) l JOIN discharge d ON d.hadm_id = l.hadm_id AND d.subject_id = l.subject_id
+                    WHERE l.subject_id = :s ORDER BY d.charttime DESC, d.note_id DESC LIMIT 1""", {"s": p["subject_id"]})[0]
         return p, wording.format(**p), {"hadm_id": int(r["hadm_id"]), "note_id": r["note_id"]}
     def score(p, ref, calls, answer):
         return {"tools": called(calls, "get_patient_overview", subject_id=p["subject_id"]) and any(

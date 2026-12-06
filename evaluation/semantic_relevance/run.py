@@ -3,8 +3,9 @@
 Each query is a lay paraphrase of a clinical concept. One held-out patient is chosen per concept such that some, but
 not all, of their notes literally contain a clinical term for it. Automatic ("silver") relevance: a note is relevant
 if it contains one of the concept's terms (mentions include negated findings, which are still topically relevant).
-Baseline: search_patient_notes with the same lay words as a keyword. A labeling sheet (labeling_sheet.csv) lets a
-reviewer add human ("gold") relevance labels for the returned notes.
+Baseline: search_patient_notes with the same lay words as a keyword. Reported results use the automatic labels only;
+human relevance labels were not collected (a documented limitation). labeling_sheet.csv lists the returned passages
+in case a clinical reviewer labels them later.
 
 Usage (from the evaluation folder; needs the hybrid environment and models):
     MCP_RETRIEVAL_MODEL_DIR=../data/retrieval_models <hybrid-env>/bin/python -m semantic_relevance.run
@@ -94,7 +95,7 @@ def main():
                "precision_at_3": mean("precision_at_3"), "recall_at_5": mean("recall_at_5"),
                "baseline_queries_with_any_relevant_hit": sum(r["baseline_keyword_relevant"] > 0 for r in ok),
                "median_latency_s": statistics.median(r["latency_ms"] for r in ok) / 1000 if ok else None,
-               "labels": "silver = literal clinical-term match; add gold labels in labeling_sheet.csv"}
+               "labels": "automatic (silver): literal clinical-term match; no human labels"}
     meta["finished_utc"] = datetime.now().astimezone().isoformat()
     (out_dir / "metadata.json").write_text(json.dumps(meta, indent=2, default=str))
     (out_dir / "results.json").write_text(json.dumps(results, indent=2, default=str))

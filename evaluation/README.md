@@ -9,7 +9,7 @@ outside version control and share them only within the credentialed team.
 | `tool_accuracy/` | Each tool called with fixed parameters and compared with independent reference SQL: precision, recall, exact order, statistics and expected suppression. Cases cover common, rare, empty and edge situations (missing admission IDs, date-inferred links, missing patient records, top-coded ages, cross-patient IDs). | `python -m tool_accuracy.run --split dev` |
 | `governance/run_local.py` | Small-cohort suppression, near-duplicate cohort refusal, per-call and per-session row limits (including after a restart), audit completeness and privacy, and input validation for every tool. | `python -m governance.run_local` |
 | `governance/run_authorization.py` | The server in hosted (gateway) mode on localhost with a local PostgreSQL audit store: missing, forged and spoofed credentials, per-user identity, role-based tool access, researcher counts-only output, unlisted users, and audit persistence across a restart. | `python -m governance.run_authorization` |
-| `semantic_relevance/` | `search_notes_semantic` (hybrid) on lay paraphrases of clinical concepts: success@k, precision@3 and recall@5 against literal-term labels, a keyword baseline, and a sheet for human relevance labels. | `MCP_RETRIEVAL_MODEL_DIR=../data/retrieval_models python -m semantic_relevance.run` |
+| `semantic_relevance/` | `search_notes_semantic` (hybrid) on lay paraphrases of clinical concepts: success@k, precision@3 and recall@5 against automatic literal-term labels (no human labels; a documented limitation), and a keyword baseline. | `MCP_RETRIEVAL_MODEL_DIR=../data/retrieval_models python -m semantic_relevance.run` |
 
 ## Setup
 
