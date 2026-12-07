@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -12,6 +13,8 @@ from databricks.sdk.core import Config
 from databricks.sdk.credentials_provider import credentials_strategy
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
+
+log = logging.getLogger("clinical_data_mcp.gateway")
 
 
 def configuration():
@@ -56,15 +59,17 @@ class GatewayAuth:
             if scheme.lower() == "bearer" and token:
                 client = next((c for c in settings.get("clients", []) if hmac.compare_digest(c["token_sha256"], hashed)
                                and c["expires_at"] > time.time()), None)
-        except (OSError, KeyError, TypeError, ValueError):
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            log.error("Gateway configuration could not be loaded: %s", type(error).__name__)
             response = JSONResponse({"error": "Authentication configuration is unavailable."}, status_code=503)
             return await response(scope, receive, send)
         if client is None:
             if scheme.lower() == "bearer" and token and settings.get("oauth") and self.sql:
                 try:
                     scope.setdefault("state", {})["oauth_identity"] = await to_thread.run_sync(oauth_identity, token, settings["oauth"], self.sql)
-                except Exception:
-                    pass
+                except Exception as error:
+                    # The check only runs SELECT current_user(); its errors carry no clinical data or tokens.
+                    log.warning("OAuth identity check failed (%s): %s", type(error).__name__, str(error)[:300])
                 else:
                     return await self.app(scope, receive, send)
             response = JSONResponse({"error": "Authentication required."}, status_code=401,
